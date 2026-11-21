@@ -29,8 +29,7 @@ impl GeneralizedLinearMixedModel {
     /// optimum. Each `jitter_restart_*` run supplies its jittered θ as a
     /// `start_theta` warm start: one profiled PIRLS solve at that θ gives the
     /// fixed effects and the joint stage starts there, so the jitter perturbs
-    /// the joint stage directly (see
-    /// [`OptimizerControl::start_theta`](crate::model::OptimizerControl)).
+    /// the joint stage directly (see [`GlmmFitOptions::optimizer_control`]).
     pub fn verify_convergence(&mut self) -> Result<ConvergenceVerification> {
         self.verify_convergence_with_options(ConvergenceVerificationOptions::glmm_defaults())
     }

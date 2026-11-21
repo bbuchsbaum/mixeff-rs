@@ -699,13 +699,11 @@ impl GeneralizedLinearMixedModel {
                 }
             }
             continuation.gain = start_objective - incumbent;
-            // The stop stays an FTOL stop unless the continuation ran the
-            // fit's budget out short of stationarity.
-            nlopt_result = if continuation.outcome != "stationary" && spent() >= maxeval as usize {
-                Ok((nlopt::SuccessState::MaxEvalReached, incumbent))
-            } else {
-                Ok((nlopt::SuccessState::FtolReached, incumbent))
-            };
+            // The stop stays an FTOL stop: the continuation extends it toward
+            // the certificate's stationarity rule, and whether it got there
+            // is recorded on the certificate (and decided by it), not by
+            // relabelling the stop as a budget stop.
+            nlopt_result = Ok((nlopt::SuccessState::FtolReached, incumbent));
         }
 
         let me = model.into_inner();
@@ -1002,7 +1000,11 @@ impl GeneralizedLinearMixedModel {
         // As for NLopt BOBYQA: continue an FTOL/stagnation stop that the
         // certificate's stationarity rule rejects, with a Newton step from
         // the check's readings and a fresh TrustBQ model at the restart
-        // radius, while budget remains.
+        // radius, while budget remains. Compact spaces (at most twelve
+        // parameters) are always finished by the full finite-difference
+        // Newton polish below, which is cheaper there (about 2n² evaluations
+        // per step) and handles correlated covariance parameters the
+        // diagonal step cannot, so they are not continued here.
         let mut result = result;
         let mut check_evaluations = 0usize;
         let mut continuation = JointStationarityContinuation {
@@ -1010,10 +1012,12 @@ impl GeneralizedLinearMixedModel {
             ..JointStationarityContinuation::default()
         };
         let mut last_check: Option<JointStationarityCheck> = None;
-        let continuable = matches!(
-            result.stop_reason,
-            TrustBqStopReason::ObjectiveTolerance | TrustBqStopReason::ObjectiveStagnation
-        ) && !matches!(
+        let continuable = !compact_joint_space
+            && matches!(
+                result.stop_reason,
+                TrustBqStopReason::ObjectiveTolerance | TrustBqStopReason::ObjectiveStagnation
+            )
+            && !matches!(
             confirmation,
             JointFtolConfirmation::Unconfirmed {
                 reason: "restart_failed",
@@ -1127,15 +1131,8 @@ impl GeneralizedLinearMixedModel {
             continuation.gain = start_objective - best_fmin.get().min(result.fmin);
             // `result` now holds the last restart; the logged best point
             // (selected below) is the incumbent. The stop keeps its FTOL
-            // label unless the continuation ran the budget out short of
-            // stationarity.
-            result.stop_reason = if continuation.outcome != "stationary"
-                && spent(check_evaluations) >= maxeval as usize
-            {
-                TrustBqStopReason::MaxEvaluations
-            } else {
-                stop_reason
-            };
+            // label, as for NLopt BOBYQA.
+            result.stop_reason = stop_reason;
         }
         let fevals = fevals.max(evaluations.get()) + check_evaluations;
 
