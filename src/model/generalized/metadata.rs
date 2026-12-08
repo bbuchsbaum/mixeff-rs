@@ -448,6 +448,7 @@ impl GeneralizedLinearMixedModel {
             Some(inspection) => inspection.artifact,
             None => {
                 let mut probe = self.clone();
+                probe.lmm.progress_callback = None;
                 probe.issue_deferred_joint_laplace_inference();
                 probe.lmm.compiler_artifact
             }

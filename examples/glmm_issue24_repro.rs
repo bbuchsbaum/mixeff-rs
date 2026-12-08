@@ -10,7 +10,7 @@
 //! `immediate` (lag 0) and `postlog` (second half of the session) slopes, and
 //! a near-zero `postlog` slope variance.
 //!
-//!   cargo run --release --example glmm_issue24_repro -- [mode] [optimizer]
+//!   cargo run --release --features unstable-internals --example glmm_issue24_repro -- [mode] [optimizer]
 //!
 //! `mode`: `default` (default), `maxfeval=N`, `warm` (fit, then refit with
 //! the fitted θ as `start_theta`), `verify` (fit, then `verify_convergence`).
@@ -116,18 +116,25 @@ fn simulate() -> DataFrame {
 }
 
 fn new_model(data: &DataFrame) -> GeneralizedLinearMixedModel {
-    let formula =
-        parse_formula("y ~ lag + block + trial + (1 + immediate + postlog || sid) + (1 | item)")
-            .unwrap();
+    let formula = parse_formula(if hard() {
+        "y ~ lag + block + trial + trial2 + trial3 + (1 + immediate + postlog || sid) + (1 | item)"
+    } else {
+        "y ~ lag + block + trial + (1 + immediate + postlog || sid) + (1 | item)"
+    })
+    .unwrap();
     GeneralizedLinearMixedModel::new(formula, data, Family::Binomial, Some(LinkFunction::Logit))
         .unwrap()
 }
 
-fn report(tag: &str, model: &GeneralizedLinearMixedModel, seconds: f64) {
-    let optsum = model.lmm().optsum();
+fn report(tag: &str, model: &mut GeneralizedLinearMixedModel, seconds: f64) {
+    let inspection_start = Instant::now();
+    model.try_compiler_artifact().unwrap();
+    let optsum = model.opt_summary();
     let cert = model.compiler_artifact().optimizer_certificate.as_ref();
+    let inspection_seconds = inspection_start.elapsed().as_secs_f64();
     println!("== {tag}");
-    println!("  wall:          {seconds:.1}s");
+    println!("  fit:           {seconds:.3}s");
+    println!("  first artifact inspection: {inspection_seconds:.3}s");
     println!(
         "  stop:          {}  ({} / {} joint evals; initializer {:?} evals, {:?})",
         optsum.return_value,
@@ -138,6 +145,9 @@ fn report(tag: &str, model: &GeneralizedLinearMixedModel, seconds: f64) {
     );
     println!("  objective:     {:.8}", model.objective());
     println!("  logLik:        {:.8}", model.loglikelihood());
+    println!("  coefficients:  {:?}", model.coef_names());
+    println!("  beta:          {:?}", model.coef().as_slice());
+    println!("  SE:            {:?}", model.stderror().as_slice());
     println!("  theta:         {:?}", model.theta());
     if let Some(cert) = cert {
         println!("  status:        {:?}", cert.status);
@@ -186,7 +196,7 @@ fn main() {
     model
         .fit_with_glmm_options(options(optimizer, control))
         .unwrap();
-    report(&mode, &model, start.elapsed().as_secs_f64());
+    report(&mode, &mut model, start.elapsed().as_secs_f64());
 
     if mode == "warm" {
         let theta = model.theta().to_vec();
@@ -199,7 +209,7 @@ fn main() {
         .unwrap();
         report(
             "warm start_theta = fitted theta",
-            &warm,
+            &mut warm,
             start.elapsed().as_secs_f64(),
         );
         println!(

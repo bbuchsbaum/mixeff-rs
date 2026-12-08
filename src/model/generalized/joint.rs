@@ -11,6 +11,12 @@ fn normal_wald_two_sided_p_value(normal: &Normal, z: f64) -> f64 {
     2.0 * normal.sf(z.abs())
 }
 
+enum JointModeStart<'a> {
+    Zero,
+    Supplied(&'a [DMatrix<f64>]),
+    PreviousProbe,
+}
+
 impl GeneralizedLinearMixedModel {
     /// Labelled joint GLMM Laplace fit.
     ///
@@ -100,7 +106,7 @@ impl GeneralizedLinearMixedModel {
                 &start_params,
                 start_beta.len(),
                 n_agq,
-                Some(&fallback_fast_pirls.u),
+                JointModeStart::Supplied(&fallback_fast_pirls.u),
             );
             self.take_pending_interrupt()?;
         }
@@ -196,7 +202,7 @@ impl GeneralizedLinearMixedModel {
                 &start_params,
                 n_beta,
                 n_agq,
-                Some(&warm_modes),
+                JointModeStart::Supplied(&warm_modes),
             );
             self.take_pending_interrupt()?;
         }
@@ -446,6 +452,7 @@ impl GeneralizedLinearMixedModel {
         let feval_count = std::cell::Cell::new(0i64);
         let fit_log: Rc<RefCell<Vec<FitLogEntry>>> = Rc::new(RefCell::new(Vec::new()));
         let model = std::cell::RefCell::new(self);
+        let previous_solved = Cell::new(false);
         let obj_fn = |params: &[f64], _grad: Option<&mut [f64]>, _data: &mut ()| -> f64 {
             feval_count.set(feval_count.get() + 1);
             let mut model = model.borrow_mut();
@@ -456,7 +463,7 @@ impl GeneralizedLinearMixedModel {
             ) {
                 return f64::INFINITY;
             }
-            let objective = model.joint_glmm_deviance_at_params(params, n_beta, n_agq);
+            let objective = model.joint_optimizer_probe(params, n_beta, n_agq, &previous_solved);
             fit_log.borrow_mut().push(FitLogEntry {
                 theta: params.to_vec(),
                 objective,
@@ -614,7 +621,7 @@ impl GeneralizedLinearMixedModel {
                 }
             );
         if continuable {
-            let check_cost = 2 * n_params + 1;
+            let check_cost = joint_gradient_max_probes(n_params);
             let start_objective = match &nlopt_result {
                 Ok((_, fmin)) | Err((_, fmin)) => *fmin,
             };
@@ -890,13 +897,24 @@ impl GeneralizedLinearMixedModel {
         // Objective evaluations across all passes, including a restart that
         // fails part-way (its own count is lost with its error).
         let evaluations = Cell::new(0usize);
+        let check_evaluations = Cell::new(0usize);
+        let spent = || evaluations.get() + check_evaluations.get();
+        let previous_solved = Cell::new(false);
         let mut objective_fn = |z: &[f64]| -> Result<f64> {
             evaluations.set(evaluations.get() + 1);
+            if let Some(callback) = &progress_callback {
+                callback.report_evaluation(
+                    FitProgressPhase::JointGlmmOptimizer,
+                    spent(),
+                    Some(maxeval as usize),
+                )?;
+            }
             let params = to_x(z);
             let params = params.as_slice();
-            let raw_objective = model
-                .borrow_mut()
-                .joint_glmm_deviance_at_params(params, n_beta, n_agq);
+            let raw_objective =
+                model
+                    .borrow_mut()
+                    .joint_optimizer_probe(params, n_beta, n_agq, &previous_solved);
             if let Some(message) = model.borrow_mut().pending_progress_error.take() {
                 return Err(MixedModelError::Interrupted(message));
             }
@@ -915,21 +933,6 @@ impl GeneralizedLinearMixedModel {
             }
             Ok(objective)
         };
-        let mut last_progress = 0usize;
-        // Evaluations spent by earlier TrustBQ passes, so progress reports
-        // count the whole fit across confirmation restarts.
-        let spent_before_pass = Cell::new(0usize);
-        let mut progress_fn = |progress: &TrustBqProgress<'_>| -> Result<bool> {
-            if let Some(callback) = &progress_callback {
-                callback.report_if_due(
-                    FitProgressPhase::JointGlmmOptimizer,
-                    spent_before_pass.get() + progress.fevals,
-                    Some(maxeval.max(1) as usize),
-                    &mut last_progress,
-                )?;
-            }
-            Ok(false)
-        };
         let pass_options =
             |initial_radius: f64, final_radius: f64, max_evaluations: usize| TrustBqOptions {
                 initial_radius,
@@ -947,7 +950,7 @@ impl GeneralizedLinearMixedModel {
                 ..TrustBqOptions::default()
             };
 
-        let result = minimize_trust_bq_with_progress(
+        let result = minimize_trust_bq(
             &initial_z,
             &lower_bounds_z,
             &upper_bounds,
@@ -962,7 +965,6 @@ impl GeneralizedLinearMixedModel {
                 maxeval as usize,
             ),
             &mut objective_fn,
-            &mut progress_fn,
         )?;
         // An objective-tolerance or stagnation stop rests on one small
         // accepted step (or a few stalled iterations) of one interpolation
@@ -979,23 +981,17 @@ impl GeneralizedLinearMixedModel {
         let plan =
             JointRestartPlan::for_model_size(model_size, maxeval as usize, ftol_abs, ftol_rel);
         let restart_radius = JOINT_RESTART_STEP_FACTOR * JOINT_TRUST_BQ_INITIAL_RADIUS;
-        let (result, fevals, confirmation) = confirm_joint_trust_bq_stop(
-            result,
-            evaluations.get(),
-            &plan,
-            |start, budget, spent| {
-                spent_before_pass.set(spent);
-                let restart = minimize_trust_bq_with_progress(
+        let (result, fevals, confirmation) =
+            confirm_joint_trust_bq_stop(result, evaluations.get(), &plan, |start, budget, _| {
+                let restart = minimize_trust_bq(
                     start,
                     &lower_bounds_z,
                     &upper_bounds,
                     pass_options(restart_radius, JOINT_TRUST_BQ_FINAL_RADIUS, budget),
                     &mut objective_fn,
-                    &mut progress_fn,
                 );
                 (restart, evaluations.get())
-            },
-        )?;
+            })?;
 
         // As for NLopt BOBYQA: continue an FTOL/stagnation stop that the
         // certificate's stationarity rule rejects, with a Newton step from
@@ -1006,7 +1002,6 @@ impl GeneralizedLinearMixedModel {
         // per step) and handles correlated covariance parameters the
         // diagonal step cannot, so they are not continued here.
         let mut result = result;
-        let mut check_evaluations = 0usize;
         let mut continuation = JointStationarityContinuation {
             outcome: "not_run",
             ..JointStationarityContinuation::default()
@@ -1018,14 +1013,14 @@ impl GeneralizedLinearMixedModel {
                 TrustBqStopReason::ObjectiveTolerance | TrustBqStopReason::ObjectiveStagnation
             )
             && !matches!(
-            confirmation,
-            JointFtolConfirmation::Unconfirmed {
-                reason: "restart_failed",
-                ..
-            }
-        );
+                confirmation,
+                JointFtolConfirmation::Unconfirmed {
+                    reason: "restart_failed",
+                    ..
+                }
+            );
         if continuable {
-            let check_cost = 2 * n_params + 1;
+            let check_cost = joint_gradient_max_probes(n_params);
             let transform_lu = transform.clone().lu();
             let to_z = |x: &[f64]| -> Option<Vec<f64>> {
                 let offset = DVector::from_iterator(
@@ -1039,7 +1034,6 @@ impl GeneralizedLinearMixedModel {
             };
             let stop_reason = result.stop_reason;
             let start_objective = best_fmin.get().min(result.fmin);
-            let spent = |checks: usize| evaluations.get() + checks;
             loop {
                 let incumbent = best_fmin.get().min(result.fmin);
                 let params = if best_fmin.get() <= result.fmin {
@@ -1047,7 +1041,7 @@ impl GeneralizedLinearMixedModel {
                 } else {
                     to_x(&result.x)
                 };
-                let remaining = (maxeval as usize).saturating_sub(spent(check_evaluations));
+                let remaining = (maxeval as usize).saturating_sub(spent());
                 if remaining < check_cost {
                     continuation.outcome = "insufficient_evaluation_budget";
                     break;
@@ -1062,7 +1056,7 @@ impl GeneralizedLinearMixedModel {
                 if let Some(message) = model.borrow_mut().pending_progress_error.take() {
                     return Err(MixedModelError::Interrupted(message));
                 }
-                check_evaluations += check.evaluations;
+                check_evaluations.set(check_evaluations.get() + check.evaluations);
                 continuation.evaluations += check.evaluations;
                 if !check.fails {
                     continuation.outcome = "stationary";
@@ -1078,7 +1072,7 @@ impl GeneralizedLinearMixedModel {
                 let mut improved = false;
                 if let Some(step) = check.newton_step(&lower_bounds, n_beta) {
                     for trial in joint_newton_trials(&params, &step, &lower_bounds) {
-                        if spent(check_evaluations) >= maxeval as usize {
+                        if spent() >= maxeval as usize {
                             break;
                         }
                         let Some(z) = to_z(&trial) else {
@@ -1092,7 +1086,7 @@ impl GeneralizedLinearMixedModel {
                         }
                     }
                 }
-                let remaining = (maxeval as usize).saturating_sub(spent(check_evaluations));
+                let remaining = (maxeval as usize).saturating_sub(spent());
                 let Some(start) = to_z(&best_params.borrow().clone()) else {
                     continuation.outcome = "no_progress";
                     break;
@@ -1103,8 +1097,7 @@ impl GeneralizedLinearMixedModel {
                 }
                 let before_restart = best_fmin.get();
                 let before = evaluations.get();
-                spent_before_pass.set(spent(check_evaluations));
-                let restart = minimize_trust_bq_with_progress(
+                let restart = minimize_trust_bq(
                     &start,
                     &lower_bounds_z,
                     &upper_bounds,
@@ -1114,7 +1107,6 @@ impl GeneralizedLinearMixedModel {
                         remaining.min(plan.restart_budget),
                     ),
                     &mut objective_fn,
-                    &mut progress_fn,
                 );
                 continuation.evaluations += evaluations.get() - before;
                 match restart {
@@ -1134,7 +1126,7 @@ impl GeneralizedLinearMixedModel {
             // label, as for NLopt BOBYQA.
             result.stop_reason = stop_reason;
         }
-        let fevals = fevals.max(evaluations.get()) + check_evaluations;
+        let fevals = fevals.max(evaluations.get()) + check_evaluations.get();
 
         let logged_best_params = best_params.into_inner();
         let logged_best_fmin = best_fmin.get();
@@ -1198,7 +1190,7 @@ impl GeneralizedLinearMixedModel {
             }
         }
 
-        if compact_joint_space {
+        if compact_joint_space && certificate.evidence.optimizer_stop.acceptable_stop {
             if let Some(polished) =
                 me.polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 2.0e-2)
             {
@@ -1258,12 +1250,6 @@ impl GeneralizedLinearMixedModel {
                     me.refresh_dispersion();
                     me.lmm.optsum.fmin = polished_objective;
                     me.lmm.optsum.final_params = polished;
-                    certificate = OptimizerCertificate::from_opt_summary_with_context(
-                        &me.lmm.optsum,
-                        &me.lmm.optsum.final_params,
-                        &lower_bounds,
-                        Some(me.lmm.dims.n),
-                    );
                     certification_gradient = me.joint_laplace_certification_gradient(
                         &me.lmm.optsum.final_params.clone(),
                         n_beta,
@@ -1274,6 +1260,12 @@ impl GeneralizedLinearMixedModel {
                     beta_hessian = me.joint_working_beta_hessian();
                 }
             }
+            certificate = OptimizerCertificate::from_opt_summary_with_context(
+                &me.lmm.optsum,
+                &me.lmm.optsum.final_params,
+                &lower_bounds,
+                Some(me.lmm.dims.n),
+            );
         }
         certificate.apply_derivative_evidence(
             OptimizerDerivativeEvidence {
@@ -1458,25 +1450,23 @@ impl GeneralizedLinearMixedModel {
         n_beta: usize,
         n_agq: usize,
     ) -> f64 {
-        self.joint_glmm_deviance_at_params_from(params, n_beta, n_agq, None)
+        self.joint_glmm_deviance_at_params_from(params, n_beta, n_agq, JointModeStart::Zero)
     }
 
     /// [`joint_glmm_deviance_at_params`](Self::joint_glmm_deviance_at_params)
-    /// with the conditional-mode solve started from `warm_modes` instead of
-    /// u = 0. The value is the same objective: it is returned only when the
-    /// solve certifies the conditional mode (score at tolerance), wherever it
-    /// started.
+    /// with a selected conditional-mode start. Every finite result uses
+    /// certified modes and weights factored at the requested parameters.
     fn joint_glmm_deviance_at_params_from(
         &mut self,
         params: &[f64],
         n_beta: usize,
         n_agq: usize,
-        warm_modes: Option<&[DMatrix<f64>]>,
+        start: JointModeStart,
     ) -> f64 {
         if self.pending_progress_error.is_some()
             || params.len() != n_beta + self.theta.len()
             || !params.iter().all(|value| value.is_finite())
-            || warm_modes.is_some_and(|modes| {
+            || matches!(start, JointModeStart::Supplied(modes) if {
                 modes.len() != self.u.len()
                     || modes
                         .iter()
@@ -1488,20 +1478,28 @@ impl GeneralizedLinearMixedModel {
         }
         self.beta = DVector::from_column_slice(&params[..n_beta]);
         let theta = &params[n_beta..];
-        let solved = match warm_modes {
-            Some(modes) => {
+        let reset_modes = match start {
+            JointModeStart::Supplied(modes) => {
                 for (u, mode) in self.u.iter_mut().zip(modes) {
                     u.copy_from(mode);
                 }
-                self.update_pirls_at_theta_with_options(
-                    theta,
-                    false,
-                    GLMM_HESSIAN_PIRLS_MAX_ITER,
-                    false,
-                )
+                false
             }
-            None => self.update_pirls_at_theta(theta, false),
+            JointModeStart::PreviousProbe => {
+                if self.lmm.set_theta(theta).is_err() {
+                    return f64::INFINITY;
+                }
+                self.theta.clone_from_slice(theta);
+                !self.refine_logit_probe_modes()
+            }
+            JointModeStart::Zero => true,
         };
+        let solved = self.update_pirls_at_theta_with_options(
+            theta,
+            false,
+            GLMM_HESSIAN_PIRLS_MAX_ITER,
+            reset_modes,
+        );
         match solved {
             Ok(true) => {
                 let deviance = self.deviance_with_response_constants(n_agq);
@@ -1522,11 +1520,39 @@ impl GeneralizedLinearMixedModel {
         }
     }
 
+    fn joint_optimizer_probe(
+        &mut self,
+        params: &[f64],
+        n_beta: usize,
+        n_agq: usize,
+        previous_solved: &Cell<bool>,
+    ) -> f64 {
+        let start = if previous_solved.get() && self.can_reuse_joint_factor(n_agq) {
+            JointModeStart::PreviousProbe
+        } else {
+            JointModeStart::Zero
+        };
+        let objective = self.joint_glmm_deviance_at_params_from(params, n_beta, n_agq, start);
+        previous_solved.set(objective.is_finite());
+        objective
+    }
+
+    /// Only the canonical logit conditional objective has the strictly convex,
+    /// unit-dispersion score used here. Crossed models pay for a dense factor
+    /// at every cold PIRLS step.
+    fn can_reuse_joint_factor(&self, n_agq: usize) -> bool {
+        n_agq == 1
+            && self.lmm.reterms.len() > 1
+            && matches!(self.family, Family::Binomial | Family::Bernoulli)
+            && self.link == LinkFunction::Logit
+    }
+
     fn joint_glmm_deviance_at_params_for_hessian(
         &mut self,
         params: &[f64],
         n_beta: usize,
         n_agq: usize,
+        center_modes: Option<&[DMatrix<f64>]>,
     ) -> std::result::Result<f64, String> {
         if params.len() != n_beta + self.theta.len() {
             return Err(format!(
@@ -1542,11 +1568,43 @@ impl GeneralizedLinearMixedModel {
 
         self.beta = DVector::from_column_slice(&params[..n_beta]);
         let theta = &params[n_beta..];
-        let converged = self
-            .update_pirls_at_theta_with_options(theta, false, GLMM_HESSIAN_PIRLS_MAX_ITER, true)
-            .map_err(|error| format!("conditional-mode PIRLS probe failed: {error}"))?;
-        if !converged {
-            return Err("conditional-mode PIRLS probe did not converge".to_string());
+        let refine = self.can_reuse_joint_factor(n_agq);
+        let mut seeded = false;
+        if let Some(modes) = center_modes {
+            self.lmm
+                .set_theta(theta)
+                .map_err(|error| error.to_string())?;
+            self.theta.clone_from_slice(theta);
+            self.u.clone_from_slice(modes);
+            seeded = self.refine_logit_probe_modes();
+        }
+
+        let solve = |model: &mut Self, reset_modes| {
+            let result = model.update_pirls_at_theta_with_options(
+                theta,
+                false,
+                GLMM_HESSIAN_PIRLS_MAX_ITER,
+                reset_modes,
+            );
+            match result {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("conditional-mode PIRLS probe did not converge".to_string()),
+                Err(error) => {
+                    if let MixedModelError::Interrupted(message) = &error {
+                        model.pending_progress_error = Some(message.clone());
+                    }
+                    Err(format!("conditional-mode PIRLS probe failed: {error}"))
+                }
+            }
+        };
+        solve(self, !seeded)?;
+        if refine && !seeded {
+            // Keep base and fallback objectives at the same precision as their
+            // neighbors. A tiny mode error in the base biases every diagonal.
+            // If rounding prevents the tighter score, restore the standard
+            // cold PIRLS solution instead of accepting an unfinished correction.
+            let refined = self.refine_logit_probe_modes();
+            solve(self, !refined)?;
         }
 
         let deviance = self.deviance_with_response_constants(n_agq);
@@ -1921,6 +1979,10 @@ impl GeneralizedLinearMixedModel {
                 FixedEffectReliabilityReason::GlmmJointLaplaceActiveHessianWald,
             ),
             Err(hessian_reason) => {
+                // Cancellation must never be converted into conditional-on-theta inference.
+                if self.pending_progress_error.is_some() {
+                    return Err(hessian_reason);
+                }
                 let (full_covariance, covariance_payload, inference_notes) = self
                     .laplace_rx_conditional_covariance(&params, &full_coef_names, &hessian_reason)
                     .map_err(|rx_reason| format!("{hessian_reason}; RX fallback: {rx_reason}"))?;
@@ -2004,6 +2066,7 @@ impl GeneralizedLinearMixedModel {
             lower_bounds,
             active_indices,
             true,
+            &mut 0,
         );
         self.record_full_newton_decrement(hessian.as_ref(), active_indices);
         let hessian = hessian?;
@@ -2099,6 +2162,7 @@ impl GeneralizedLinearMixedModel {
         Ok((covariance, payload, notes))
     }
 
+    #[cfg(test)]
     pub(super) fn finite_difference_joint_laplace_hessian(
         &mut self,
         params: &[f64],
@@ -2110,6 +2174,7 @@ impl GeneralizedLinearMixedModel {
             lower_bounds,
             &active_indices,
             false,
+            &mut 0,
         )
     }
 
@@ -2119,17 +2184,35 @@ impl GeneralizedLinearMixedModel {
         lower_bounds: &[f64],
         active_indices: &[usize],
         use_hessian_certification_probe: bool,
+        evaluations: &mut usize,
     ) -> std::result::Result<DMatrix<f64>, String> {
         let n = active_indices.len();
         let p = self.beta.len();
         let n_agq = self.lmm.optsum.n_agq;
 
+        let phase = if use_hessian_certification_probe {
+            FitProgressPhase::JointGlmmInference
+        } else {
+            FitProgressPhase::JointGlmmPolish
+        };
+
+        let mut center_modes = None;
         macro_rules! eval_hessian_probe {
-            ($probe:expr, $context:expr) => {
+            ($probe:expr, $context:expr) => {{
+                *evaluations += 1;
+                if !self.report_glmm_evaluation(phase, *evaluations, 2 * n * n + 1) {
+                    return Err("joint Hessian probe interrupted".to_string());
+                }
                 if use_hessian_certification_probe {
-                    match self.joint_glmm_deviance_at_params_for_hessian($probe, p, n_agq) {
+                    match self.joint_glmm_deviance_at_params_for_hessian(
+                        $probe,
+                        p,
+                        n_agq,
+                        center_modes.as_deref(),
+                    ) {
                         Ok(value) => value,
                         Err(reason) => {
+                            *evaluations += 1;
                             let _ = self.joint_glmm_deviance_at_params(params, p, n_agq);
                             return Err(format!("{}: {}", $context, reason));
                         }
@@ -2139,11 +2222,12 @@ impl GeneralizedLinearMixedModel {
                     if value.is_finite() {
                         value
                     } else {
+                        *evaluations += 1;
                         let _ = self.joint_glmm_deviance_at_params(params, p, n_agq);
                         return Err(format!("{} is non-finite", $context));
                     }
                 }
-            };
+            }};
         }
 
         let base = eval_hessian_probe!(
@@ -2151,6 +2235,9 @@ impl GeneralizedLinearMixedModel {
             "joint-laplace GLMM Hessian certificate base objective"
         );
 
+        if use_hessian_certification_probe && self.can_reuse_joint_factor(n_agq) {
+            center_modes = Some(self.u.clone());
+        }
         let mut steps = Vec::with_capacity(n);
         for &index in active_indices {
             let value = *params.get(index).ok_or_else(|| {
@@ -2165,6 +2252,7 @@ impl GeneralizedLinearMixedModel {
                 .copied()
                 .unwrap_or(f64::NEG_INFINITY);
             if lower.is_finite() && value - h <= lower {
+                *evaluations += 1;
                 let _ = self.joint_glmm_deviance_at_params(params, p, n_agq);
                 return Err(format!(
                     "joint-laplace GLMM Hessian central difference step for parameter {} would cross its lower bound",
@@ -2196,8 +2284,23 @@ impl GeneralizedLinearMixedModel {
                     i + 1
                 )
             );
-            hessian[(active_i, active_i)] = (f_plus - 2.0 * base + f_minus) / (hi * hi);
-
+            let diagonal = (f_plus - 2.0 * base + f_minus) / (hi * hi);
+            hessian[(active_i, active_i)] = diagonal;
+            // A positive-definite matrix has positive diagonal entries. In
+            // this case neither covariance nor the full Newton decrement can
+            // use the matrix, irrespective of its mixed derivatives.
+            if use_hessian_certification_probe && (!diagonal.is_finite() || diagonal <= 0.0) {
+                *evaluations += 1;
+                let _ = self.joint_glmm_deviance_at_params(params, p, n_agq);
+                return Err(format!(
+                    "joint-laplace GLMM Hessian cannot be certified: diagonal curvature for parameter {} is {diagonal:.6e}",
+                    i + 1
+                ));
+            }
+        }
+        for active_i in 0..n {
+            let i = active_indices[active_i];
+            let hi = steps[active_i];
             for active_j in 0..active_i {
                 let j = active_indices[active_j];
                 let hj = steps[active_j];
@@ -2253,6 +2356,7 @@ impl GeneralizedLinearMixedModel {
                 hessian[(active_j, active_i)] = value;
             }
         }
+        *evaluations += 1;
         let _ = self.joint_glmm_deviance_at_params(params, p, n_agq);
 
         Ok(hessian)
@@ -2268,13 +2372,19 @@ impl GeneralizedLinearMixedModel {
         let p = self.beta.len();
         let n_agq = self.lmm.optsum.n_agq;
         let mut current = params.to_vec();
-        let mut current_objective = self.joint_glmm_deviance_at_params(&current, p, n_agq);
-        if !current_objective.is_finite() {
-            return None;
-        }
+        let active_indices: Vec<_> = (0..params.len()).collect();
+        // A full stencil needs its base, two evaluations per diagonal, four
+        // per pair, and restoration. Reserve one line-search trial as well.
+        let hessian_cost = 2 * params.len().saturating_pow(2) + 2;
+        let maximum = self.lmm.optsum.max_feval;
+        let starting_count = self.lmm.optsum.feval;
         let (ftol_abs, ftol_rel) = self.joint_ftol();
 
         for _ in 0..max_iterations {
+            let remaining = maximum.saturating_sub(self.lmm.optsum.feval).max(0) as usize;
+            if remaining < joint_gradient_max_probes(params.len()) + hessian_cost + 2 {
+                break;
+            }
             let certification = self.joint_laplace_certification_gradient(
                 &current,
                 p,
@@ -2282,6 +2392,11 @@ impl GeneralizedLinearMixedModel {
                 lower_bounds,
                 gradient_tolerance,
             );
+            self.lmm.optsum.feval += certification.evaluation_count() as i64;
+            let current_objective = certification.base_objective;
+            if !current_objective.is_finite() {
+                break;
+            }
             // Polish only on assessed gradient signal: components the
             // noise-aware probe could not assess carry no usable descent
             // direction, and Newton steps on probe noise just burn a full
@@ -2315,12 +2430,19 @@ impl GeneralizedLinearMixedModel {
                 break;
             }
 
-            let hessian = self
-                .finite_difference_joint_laplace_hessian(&current, lower_bounds)
-                .ok()?;
-            let step = hessian
-                .cholesky()
-                .map(|cholesky| cholesky.solve(&DVector::from_column_slice(&gradient)))?;
+            let mut probes = 0;
+            let hessian = self.finite_difference_joint_laplace_hessian_for_indices(
+                &current,
+                lower_bounds,
+                &active_indices,
+                false,
+                &mut probes,
+            );
+            self.lmm.optsum.feval += probes as i64;
+            let Some(cholesky) = hessian.ok().and_then(|matrix| matrix.cholesky()) else {
+                break;
+            };
+            let step = cholesky.solve(&DVector::from_column_slice(&gradient));
             if !step.iter().all(|value| value.is_finite()) {
                 break;
             }
@@ -2331,6 +2453,9 @@ impl GeneralizedLinearMixedModel {
 
             let mut accepted = None;
             for damping in [1.0, 0.5, 0.25, 0.125, 0.0625] {
+                if self.lmm.optsum.feval >= maximum - 1 {
+                    break;
+                }
                 let mut trial = current.clone();
                 for (index, value) in trial.iter_mut().enumerate() {
                     *value -= damping * step[index];
@@ -2345,6 +2470,7 @@ impl GeneralizedLinearMixedModel {
                 if !trial.iter().all(|value| value.is_finite()) {
                     continue;
                 }
+                self.lmm.optsum.feval += 1;
                 let trial_objective = self.joint_glmm_deviance_at_params(&trial, p, n_agq);
                 if trial_objective.is_finite()
                     // The former 1e-9 relative floor rejected improvements
@@ -2352,20 +2478,23 @@ impl GeneralizedLinearMixedModel {
                     // gap and the joint optimizer's 1e-8 absolute tolerance.
                     && trial_objective < current_objective - objective_tolerance
                 {
-                    accepted = Some((trial, trial_objective));
+                    accepted = Some(trial);
                     break;
                 }
             }
 
-            let Some((trial, trial_objective)) = accepted else {
+            let Some(trial) = accepted else {
                 break;
             };
             current = trial;
-            current_objective = trial_objective;
         }
 
-        let _ = self.joint_glmm_deviance_at_params(&current, p, n_agq);
-        Some(current)
+        // A rejected line-search probe can leave the working factors at its trial.
+        if self.lmm.optsum.feval > starting_count {
+            self.lmm.optsum.feval += 1;
+            let _ = self.joint_glmm_deviance_at_params(&current, p, n_agq);
+        }
+        (current != params).then_some(current)
     }
 
     pub(super) fn certified_joint_laplace_fixed_covariance(&self) -> Option<DMatrix<f64>> {
@@ -2866,12 +2995,20 @@ pub(crate) fn default_joint_glmm_optimizer() -> Optimizer {
     }
 }
 
+// A coordinate may need three two-sided probes. Include the base and
+// the final restoration after escalation when reserving optimizer budget.
+fn joint_gradient_max_probes(n_params: usize) -> usize {
+    6 * n_params + 2
+}
+
 pub(crate) fn trust_bq_joint_glmm_default_maxeval(n_params: usize) -> u32 {
-    // Native TrustBQ uses local quadratic models, so it should need far fewer
-    // objective calls than the previous COBYLA fallback while still leaving
-    // enough budget for mixed beta/theta scales on large-intercept Bernoulli
-    // models.
-    (500usize + 80usize * n_params.max(1)).min(8_000) as u32
+    // The first acceptable FTOL step can precede stationarity. Two crossed
+    // binomial regressions in #24 needed 2,325 and 2,572 evaluations to
+    // certify after continuation. Keep the large-design ceiling and leave
+    // explicitly configured limits to joint_glmm_configured_maxeval_for.
+    500usize
+        .saturating_add(80usize.saturating_mul(n_params))
+        .clamp(3_000, 8_000) as u32
 }
 
 pub(crate) fn joint_glmm_default_maxeval_for(optimizer: Optimizer, n_params: usize) -> u32 {
@@ -3093,7 +3230,7 @@ mod centered_adoption_tests {
                 assert!((actual_u - expected_u).abs() < 1e-8);
             }
             let hessian_probe = model
-                .joint_glmm_deviance_at_params_for_hessian(&params, 4, 1)
+                .joint_glmm_deviance_at_params_for_hessian(&params, 4, 1, None)
                 .unwrap();
             assert!((hessian_probe - actual).abs() < 1e-9);
         }
@@ -3208,10 +3345,80 @@ fn validate_glmm_fixed_effect_variances(
 mod stationarity_continuation_tests {
     use super::*;
 
+    #[test]
+    fn crossed_logit_probes_match_dense_conditional_mode_reference() {
+        let mut data = DataFrame::new();
+        let mut y = Vec::new();
+        let mut x = Vec::new();
+        let mut g = Vec::new();
+        let mut item = Vec::new();
+        for group in 0..8 {
+            for observation in 0..10 {
+                x.push((observation as f64 - 4.5) / 5.0);
+                y.push(f64::from((7 * group + 3 * observation) % 11 < 5));
+                g.push(group.to_string());
+                item.push(observation.to_string());
+            }
+        }
+        data.add_numeric("y", y).unwrap();
+        data.add_numeric("x", x).unwrap();
+        data.add_categorical("g", g).unwrap();
+        data.add_categorical("item", item).unwrap();
+        let mut model = GeneralizedLinearMixedModel::new(
+            crate::formula::parse_formula("y ~ x + (1 | g) + (1 | item)").unwrap(),
+            &data,
+            Family::Binomial,
+            Some(LinkFunction::Logit),
+        )
+        .unwrap();
+        model.lmm.optsum.n_agq = 1;
+        let piv = model.lmm.feterm.piv.clone();
+        let params = |b: [f64; 2]| vec![b[piv[0]], b[piv[1]], 0.7, 0.7];
+        let center = params([-0.3, 0.4]);
+        let previous = Cell::new(false);
+        // Independent dense Newton solve: H = I + Z'WZ, score = u + Z'(mu-y),
+        // both random-intercept indicators scaled by 0.7. R's solve() takes
+        // the score below 1e-13. Include a distant step and return to center.
+        for (beta, expected) in [
+            ([-0.3, 0.4], 122.0032361094897),
+            ([-0.3, 0.4001], 122.0033980516148),
+            ([1.2, -3.0], 164.0829884004741),
+            ([-0.2999, 0.4001], 122.0033106197399),
+            ([-0.3, 0.4], 122.0032361094897),
+        ] {
+            let value = model.joint_optimizer_probe(&params(beta), 2, 1, &previous);
+            assert!((value - expected).abs() < 1e-8, "{beta:?}: {value}");
+        }
+        let hessian = model
+            .finite_difference_joint_laplace_hessian_for_indices(
+                &center,
+                &[f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0, 0.0],
+                &[0, 1],
+                true,
+                &mut 0,
+            )
+            .unwrap();
+        // R optimHess of the independent dense objective at the center.
+        let reference = [[11.94311103, 0.06574474], [0.06574474, 6.17647444]];
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    (hessian[(i, j)] - reference[piv[i]][piv[j]]).abs() < 2e-5,
+                    "H[{i},{j}]={}",
+                    hessian[(i, j)]
+                );
+            }
+        }
+    }
+
     /// A check on the separable quadratic `f(x) = Σ c_i (x_i - m_i)^2 / 2`,
     /// probed centrally at the default step only, as the certificate does
     /// for coordinates that pass without escalation.
-    fn quadratic_check(params: &[f64], minimum: &[f64], curvature: &[f64]) -> JointStationarityCheck {
+    fn quadratic_check(
+        params: &[f64],
+        minimum: &[f64],
+        curvature: &[f64],
+    ) -> JointStationarityCheck {
         let f = |x: &[f64]| -> f64 {
             x.iter()
                 .zip(minimum)
@@ -3230,7 +3437,10 @@ mod stationarity_continuation_tests {
                 vec![JointFdProbe::central(h, f(&plus), f(&minus))]
             })
             .collect::<Vec<_>>();
-        let gradient = probes.iter().map(|probe| probe[0].gradient).collect::<Vec<_>>();
+        let gradient = probes
+            .iter()
+            .map(|probe| probe[0].gradient)
+            .collect::<Vec<_>>();
         JointStationarityCheck {
             params: params.to_vec(),
             certification: JointLaplaceCertificationGradient {
@@ -3302,7 +3512,10 @@ mod stationarity_continuation_tests {
         assert!(certificate.diagnostics.is_empty());
         for (outcome, severity) in [
             ("stationary", DiagnosticSeverity::Info),
-            ("insufficient_evaluation_budget", DiagnosticSeverity::Warning),
+            (
+                "insufficient_evaluation_budget",
+                DiagnosticSeverity::Warning,
+            ),
         ] {
             let mut certificate = OptimizerCertificate::not_assessed();
             record_joint_stationarity_continuation(
@@ -3321,7 +3534,10 @@ mod stationarity_continuation_tests {
                 diagnostic.payload["stationarity_continuation"],
                 serde_json::json!(outcome)
             );
-            assert_eq!(diagnostic.payload["continuation_rounds"], serde_json::json!(2));
+            assert_eq!(
+                diagnostic.payload["continuation_rounds"],
+                serde_json::json!(2)
+            );
         }
     }
 }

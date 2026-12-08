@@ -38,6 +38,23 @@ vs. `unstable-internals` surface inventory.
 
 ### Fixed (numerical)
 
+- Joint GLMM fits can continue after an objective-tolerance stop when the
+  stationarity check fails (GH #24). The automatic joint budget has a
+  3,000-evaluation floor and an 8,000-evaluation ceiling. An explicit
+  `max_feval` takes precedence. TrustBQ charges finite-difference Newton
+  polish probes to that budget and starts a step only when it can afford its
+  Hessian. Final convergence checks and fixed-effect inference have separate
+  costs. TrustBQ reports progress from the first joint objective evaluation.
+  Hosts can track Hessian progress for polish and inference and use
+  `try_compiler_artifact()` to cancel and retry inference.
+- Crossed binomial-logit fits reuse a random-effects factor to solve nearby
+  conditional-mode equations. Each objective evaluation rebuilds the factor
+  at the accepted modes for the Laplace determinant. The same procedure
+  reduces the cost of the finite-difference covariance calculation.
+- A supplied joint GLMM covariance start skips the profiled optimization and
+  obtains the corresponding fixed-effect start in one PIRLS solve.
+  `restart_from_optimum` uses the fitted joint parameters and conditional modes.
+
 - Large crossed LMMs whose analytic gradient was declined by the old
   selected-inverse guard, or whose gradient-route fit stopped on an
   accepted-step tolerance short of stationarity, now reach the optimum

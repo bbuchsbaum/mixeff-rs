@@ -267,7 +267,6 @@ struct RetainedModel {
     reuses: usize,
 }
 
-#[cfg(test)]
 pub(crate) fn minimize<F>(
     initial: &[f64],
     lower_bounds: &[f64],

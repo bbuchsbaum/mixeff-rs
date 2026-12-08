@@ -39,8 +39,7 @@ use crate::model::linear::{
 };
 use crate::model::traits::{Family, LinkFunction, MixedModelFit, RandomEffectTermInfo};
 use crate::optimizer::trust_bq::{
-    minimize_with_progress as minimize_trust_bq_with_progress, TrustBqOptions, TrustBqProgress,
-    TrustBqStopReason,
+    minimize as minimize_trust_bq, TrustBqOptions, TrustBqStopReason,
 };
 use crate::stats::{BlockDescription, MixedModelProfile, ModelSummary, VarCorr};
 use crate::types::{gh_norm, FitLogEntry, MatrixBlock, OptSummary, Optimizer, ReMat};
@@ -1080,6 +1079,21 @@ impl GeneralizedLinearMixedModel {
         }
     }
 
+    /// Complete deferred joint-Laplace inference with the fitted model's
+    /// progress callback. Cancellation leaves inference pending for a retry.
+    pub fn try_compiler_artifact(&mut self) -> Result<&CompiledModelArtifact> {
+        if self.joint_inference_pending && self.inspection.get().is_none() {
+            let mut probe = self.clone();
+            probe.issue_deferred_joint_laplace_inference();
+            probe.take_pending_interrupt()?;
+            self.inspection = std::sync::OnceLock::from(GlmmInspection {
+                artifact: probe.lmm.compiler_artifact.clone(),
+                pirls_certificate: probe.pirls_profiled_optimum_certificate,
+            });
+        }
+        Ok(self.compiler_artifact())
+    }
+
     unstable_internal_method! {
     /// The compiler artifact *without* completing a deferred profiled-optimum
     /// (PIRLS) certificate; deferred joint-Laplace fixed-effect inference is
@@ -1140,6 +1154,10 @@ impl GeneralizedLinearMixedModel {
         }
         Some(self.inspection.get_or_init(|| {
             let mut probe = self.clone();
+            // Infallible readers must never cache a cancelled partial Hessian.
+            if probe.joint_inference_pending {
+                probe.lmm.progress_callback = None;
+            }
             probe.complete_pirls_certificate();
             probe.issue_deferred_joint_laplace_inference();
             GlmmInspection {

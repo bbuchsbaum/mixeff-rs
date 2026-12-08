@@ -181,7 +181,9 @@ impl GeneralizedLinearMixedModel {
         if restart_joint_at_optimum {
             let joint_optimizer = caller_optimizer.unwrap_or(self.lmm.optsum.optimizer);
             let result = validate_joint_glmm_optimizer(joint_optimizer)
-                .and_then(|_| candidate.reset_for_refit_with_start(None, Some(start_theta.to_vec())))
+                .and_then(|_| {
+                    candidate.reset_for_refit_with_start(None, Some(start_theta.to_vec()))
+                })
                 .and_then(|_| {
                     candidate.pending_progress_error = None;
                     candidate.lmm.progress_callback = None;

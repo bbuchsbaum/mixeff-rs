@@ -3954,8 +3954,11 @@ fn joint_trust_bq_propagates_host_interrupt_callback_error() {
     let callback_events = Arc::clone(&events);
     let callback = FitProgressCallback::new(move |progress| {
         if progress.phase == FitProgressPhase::JointGlmmOptimizer {
-            callback_events.fetch_add(1, Ordering::SeqCst);
-            return Err(MixedModelError::Interrupted("test interrupt".to_string()));
+            let previous = callback_events.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(progress.current, previous, "missing early objective event");
+            if progress.current == 2 {
+                return Err(MixedModelError::Interrupted("test interrupt".to_string()));
+            }
         }
         Ok(())
     });
@@ -3963,13 +3966,14 @@ fn joint_trust_bq_propagates_host_interrupt_callback_error() {
     let error = model
         .fit_with_glmm_options(
             GlmmFitOptions::joint_laplace()
+                .with_optimizer_control(OptimizerControl::default().with_max_feval(3))
                 .with_optimizer(Optimizer::TrustBq)
                 .with_progress_callback(callback),
         )
         .unwrap_err();
 
     assert_eq!(error.code(), "interrupted");
-    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(events.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -5130,9 +5134,19 @@ fn joint_trust_bq_polish_resolves_small_gradient_gap() {
         .map(|g| g.abs())
         .fold(0.0_f64, f64::max);
     assert!(gradient_norm < 0.02, "gradient norm {gradient_norm}");
+    // The remaining two evaluations cannot pay for a full Newton stencil.
+    model.lmm.optsum.max_feval = 3000;
+    model.lmm.optsum.feval = 2998;
+    assert!(model
+        .polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 0.02)
+        .is_none());
+    assert_eq!(model.lmm.optsum.feval, 2998);
+    model.lmm.optsum.feval = 0;
     let polished = model
         .polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 0.02)
         .unwrap();
+    assert!(model.lmm.optsum.feval >= (2 * params.len() * params.len() + 1) as i64);
+    assert!(model.lmm.optsum.feval <= model.lmm.optsum.max_feval);
     let after = model.joint_glmm_deviance_at_params(&polished, n_beta, 1);
     assert!(
         (after - pinned).abs() <= 1e-7,
@@ -7269,7 +7283,10 @@ fn joint_start_theta_replaces_profiled_initializer() {
     use std::sync::Mutex;
     let mut cold = small_joint_poisson_fixture();
     cold.fit_with_options(false, 1, false).unwrap();
-    assert!(cold.opt_summary().return_value.starts_with("JOINT_LAPLACE:"));
+    assert!(cold
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
     assert!(cold.opt_summary().initializer_feval.unwrap() > 1);
 
     let initializer_events = Arc::new(Mutex::new(0usize));
@@ -7283,7 +7300,9 @@ fn joint_start_theta_replaces_profiled_initializer() {
     let mut warm = small_joint_poisson_fixture();
     warm.fit_with_glmm_options(
         GlmmFitOptions::joint_laplace()
-            .with_optimizer_control(OptimizerControl::default().with_start_theta(cold.theta.clone()))
+            .with_optimizer_control(
+                OptimizerControl::default().with_start_theta(cold.theta.clone()),
+            )
             .with_progress_callback(callback),
     )
     .unwrap();
@@ -7293,7 +7312,10 @@ fn joint_start_theta_replaces_profiled_initializer() {
         warm.opt_summary().initializer_return_value.as_deref(),
         Some("SKIPPED:START_THETA_PIRLS_BETA")
     );
-    assert!(warm.opt_summary().return_value.starts_with("JOINT_LAPLACE:"));
+    assert!(warm
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
     assert!(
         (warm.objective() - cold.objective()).abs() <= 1e-6,
         "warm {} vs cold {}",
@@ -7316,7 +7338,10 @@ fn joint_start_theta_replaces_profiled_initializer() {
 fn glmm_verify_joint_restart_from_optimum_starts_at_the_fitted_optimum() {
     let mut model = small_joint_poisson_fixture();
     model.fit_with_options(false, 1, false).unwrap();
-    assert!(model.opt_summary().return_value.starts_with("JOINT_LAPLACE:"));
+    assert!(model
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
     let mut options = crate::model::linear::ConvergenceVerificationOptions::glmm_defaults();
     options.max_function_evaluations = 25;
     options.jitter_starts = 0;
@@ -7327,4 +7352,53 @@ fn glmm_verify_joint_restart_from_optimum_starts_at_the_fitted_optimum() {
     assert!(code.starts_with("JOINT_LAPLACE"), "{code}");
     assert!(run.agrees, "{run:?}");
     assert!(run.objective_delta.unwrap().abs() <= 1e-8, "{run:?}");
+}
+
+#[test]
+fn interrupted_joint_inference_can_retry_without_refitting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut model = small_joint_poisson_fixture();
+    model.fit_with_options(false, 1, false).unwrap();
+    let expected = model
+        .clone()
+        .compiler_artifact()
+        .fixed_effect_covariance_matrix
+        .clone();
+    let initial = (model.objective(), model.opt_summary().feval);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    model.set_progress_callback(Some(FitProgressCallback::new(move |event| {
+        if event.phase == FitProgressPhase::JointGlmmInference {
+            assert!(event.total.is_some_and(|total| event.current <= total));
+            seen.fetch_add(1, Ordering::Relaxed);
+            if event.current == 2 {
+                return Err(MixedModelError::Interrupted("cancel inference".into()));
+            }
+        }
+        Ok(())
+    })));
+    assert!(matches!(
+        model.try_compiler_artifact(),
+        Err(MixedModelError::Interrupted(_))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // An infallible reader also completes the covariance even if this host
+    // still requests cancellation. It cannot permanently cache a partial result.
+    assert_eq!(
+        model
+            .clone()
+            .compiler_artifact()
+            .fixed_effect_covariance_matrix,
+        expected
+    );
+    model.set_progress_callback(None);
+    assert_eq!(
+        model
+            .try_compiler_artifact()
+            .unwrap()
+            .fixed_effect_covariance_matrix,
+        expected
+    );
+    assert_eq!((model.objective(), model.opt_summary().feval), initial);
 }
