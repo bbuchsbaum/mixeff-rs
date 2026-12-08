@@ -7276,6 +7276,62 @@ fn glmm_verify_profiled_fallback_ignores_retained_initializer_budget() {
     assert_eq!(fallback.opt_summary().initializer_max_feval, Some(8));
 }
 
+/// Exercise the automatic crossed-logit route through fitting and deferred inference.
+#[test]
+fn wide_crossed_logit_uses_single_initializer_and_joint_score_inference() {
+    let n = 1200;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(24);
+    let mut data = DataFrame::new();
+    let mut y = Vec::new();
+    let mut subject = Vec::new();
+    let mut item = Vec::new();
+    let mut condition = Vec::new();
+    for _ in 0..n {
+        let s = rand::Rng::gen_range(&mut rng, 0..16);
+        let i = rand::Rng::gen_range(&mut rng, 0..19);
+        let c = rand::Rng::gen_range(&mut rng, 0..11);
+        let eta = (s % 5) as f64 * 0.55 + (i % 4) as f64 * 0.65 + c as f64 * 0.1 - 2.5;
+        y.push(f64::from(rand::Rng::gen_bool(
+            &mut rng,
+            1.0 / (1.0 + (-eta).exp()),
+        )));
+        subject.push(format!("s{s}"));
+        item.push(format!("i{i}"));
+        condition.push(format!("c{c}"));
+    }
+    data.add_numeric("y", y).unwrap();
+    data.add_categorical("subject", subject).unwrap();
+    data.add_categorical("item", item).unwrap();
+    data.add_categorical("condition", condition).unwrap();
+    let formula = parse_formula("y ~ condition + (1 | subject) + (1 | item)").unwrap();
+    let mut model =
+        GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
+    model
+        .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
+        .unwrap();
+    let opt = model.opt_summary();
+    assert_eq!(opt.initializer_feval, Some(1));
+    assert_eq!(
+        opt.initializer_return_value.as_deref(),
+        Some("DEFAULT_THETA_PIRLS_BETA")
+    );
+    assert_eq!(opt.optimizer, Optimizer::TrustBq);
+    let artifact = model.try_compiler_artifact().unwrap();
+    let cert = artifact.optimizer_certificate.as_ref().unwrap();
+    assert!(cert.evidence.optimizer_stop.acceptable_stop);
+    assert!(cert.free_gradient_norm.unwrap() < 0.02);
+    assert!(cert.diagnostics.iter().any(|d| d
+        .message
+        .contains("used the analytic full joint-Laplace logit score")));
+    assert!(artifact
+        .fixed_effect_covariance_matrix
+        .as_ref()
+        .unwrap()
+        .notes
+        .iter()
+        .any(|note| note.contains("analytic")));
+}
+
 /// GH#24 item 5: a caller-supplied θ replaces the profiled initializer (one
 /// profiled PIRLS β solve at θ), for the fit and its refits.
 #[test]

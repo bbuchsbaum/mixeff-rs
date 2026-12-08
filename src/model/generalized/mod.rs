@@ -46,6 +46,8 @@ use crate::types::{gh_norm, FitLogEntry, MatrixBlock, OptSummary, Optimizer, ReM
 mod certify;
 mod dispersion;
 mod joint;
+mod laplace_score;
+mod logit_hessian;
 mod metadata;
 mod optimizer;
 mod pirls;

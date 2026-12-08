@@ -1213,7 +1213,10 @@ impl GeneralizedLinearMixedModel {
     }
 
     // Solve (L L') x = rhs using the factored random-effect rows.
-    fn solve_random_effect_system(&self, rhs_blocks: Vec<DVector<f64>>) -> Vec<DMatrix<f64>> {
+    pub(super) fn solve_random_effect_system(
+        &self,
+        rhs_blocks: Vec<DVector<f64>>,
+    ) -> Vec<DMatrix<f64>> {
         let k = self.lmm.reterms.len();
         let mut v_vecs: Vec<DVector<f64>> = Vec::with_capacity(k);
         for (j, mut rhs) in rhs_blocks.into_iter().enumerate() {

@@ -14,6 +14,13 @@ vs. `unstable-internals` surface inventory.
 
 ### Changed
 
+- Wide crossed binomial-logit models with independent random-effect variances
+  can use the analytic derivative of the full joint Laplace likelihood.
+  TrustBQ can start with a single PIRLS solve at the model's initial variance
+  parameters. Fixed-effect covariance uses central differences of the same
+  score over the active fixed and covariance parameters. The fit retains the
+  objective-based routes for unsupported designs and unavailable scores.
+
 - Large crossed LMMs fit several times faster (GH #24). Dense blocks larger
   than 256 columns now use [faer](https://crates.io/crates/faer)'s parallel
   kernels (rank-k downdate, Cholesky, triangular solve and inverse, large
@@ -45,7 +52,7 @@ vs. `unstable-internals` surface inventory.
   polish probes to that budget and starts a step only when it can afford its
   Hessian. Final convergence checks and fixed-effect inference have separate
   costs. TrustBQ reports progress from the first joint objective evaluation.
-  Hosts can track Hessian progress for polish and inference and use
+  Hosts can track stationarity checks and Hessian progress for polish and inference and use
   `try_compiler_artifact()` to cancel and retry inference.
 - Crossed binomial-logit fits reuse a random-effects factor to solve nearby
   conditional-mode equations. Each objective evaluation rebuilds the factor

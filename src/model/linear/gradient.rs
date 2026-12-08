@@ -1120,6 +1120,7 @@ impl ProfiledGradientInputs<'_> {
         Ok(SelectedInverse {
             dense,
             leading_levels,
+            leading_vsize: self.reterms[0].vsize,
         })
     }
 
@@ -1265,6 +1266,33 @@ impl ProfiledGradientInputs<'_> {
     }
 }
 
+impl LinearMixedModel {
+    /// Selected inverse of the random-effect Laplace Hessian, restricted to
+    /// the block entries an observation-level GLMM score can consume.
+    pub(crate) fn selected_inverse_for_gradient(&self) -> Result<SelectedInverse> {
+        let inputs = ProfiledGradientInputs {
+            a_blocks: self.a_blocks.as_slice(),
+            l_blocks: self.l_blocks.as_slice(),
+            reterms: self.reterms.as_slice(),
+            dims: self.dims,
+            reml: false,
+            sigma: None,
+            fe_blocks: None,
+            trailing_l: None,
+        };
+        let sizes: Vec<usize> = self.reterms.iter().map(|term| term.n_ranef()).collect();
+        inputs.selected_inverse(&sizes)
+    }
+
+    /// Whether the blocked selected inverse needed by the logit Laplace score
+    /// fits the established bounded-memory implementation.
+    pub(crate) fn selected_inverse_gradient_eligible(&self) -> bool {
+        let sizes: Vec<usize> = self.reterms.iter().map(|term| term.n_ranef()).collect();
+        selected_inverse_dense_entries(self.l_blocks.as_slice(), &sizes)
+            <= blocked_gradient_max_dense_entries()
+    }
+}
+
 /// `D_ℓ[a, b] += Σ_r W[ℓ·s + a, r] · S[r, ℓ·s + b]` over the stored entries
 /// of a sparse cross block, where `S = S_ij` (`q_i × q_j`) and
 /// `W = Z_ji · blockdiag(Λ_iᵀ)`, i.e. `W[row, r] = Σ_m Z_ji[row, base(r) + m] ·
@@ -1339,12 +1367,45 @@ impl TermGradientParts {
 }
 
 /// `M⁻¹` restricted to what the gradient needs.
-struct SelectedInverse {
+pub(crate) struct SelectedInverse {
     /// `dense[i][j]` for `j ≤ i`; `dense[0][0]` is empty when
     /// `leading_levels` is set.
     dense: Vec<Vec<DMatrix<f64>>>,
     /// Per-level diagonal blocks of `Z_00`, row-major `n_levels × s²`.
     leading_levels: Option<Vec<f64>>,
+    /// Vector size of the special leading term, when only its per-level
+    /// diagonal blocks were retained.
+    leading_vsize: usize,
+}
+
+impl SelectedInverse {
+    /// Read one entry needed by an observed-level contraction.  The selected
+    /// inverse deliberately retains only same-level blocks for a structured
+    /// leading term, which is sufficient here because one observation names
+    /// exactly one level of every random-effects term.
+    pub(crate) fn observed_entry(
+        &self,
+        left_term: usize,
+        left_index: usize,
+        right_term: usize,
+        right_index: usize,
+    ) -> f64 {
+        if left_term == 0 && right_term == 0 && self.leading_levels.is_some() {
+            let s = self.leading_vsize;
+            assert_eq!(
+                left_index / s,
+                right_index / s,
+                "selected inverse lacks cross-level leading entries"
+            );
+            return self.leading_levels.as_ref().expect("checked above")
+                [(left_index / s) * s * s + (left_index % s) * s + right_index % s];
+        }
+        if left_term >= right_term {
+            self.dense[left_term][right_term][(left_index, right_index)]
+        } else {
+            self.dense[right_term][left_term][(right_index, left_index)]
+        }
+    }
 }
 
 /// Read-only per-level view of a (block-)diagonal `A` or `L` block.

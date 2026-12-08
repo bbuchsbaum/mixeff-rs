@@ -116,7 +116,9 @@ pub enum FitProgressPhase {
     JointGlmmOptimizer,
     /// Objective probes in one finite-difference Hessian of a joint Newton polish.
     JointGlmmPolish,
-    /// Objective probes used for the joint fixed-effect inference Hessian.
+    /// Coordinate being assessed in a joint GLMM stationarity or restart check.
+    JointGlmmStationarity,
+    /// Likelihood or score probes used for the joint fixed-effect inference Hessian.
     JointGlmmInference,
     /// A PIRLS conditional-mode solve.
     Pirls,
