@@ -7,6 +7,21 @@
 use super::*;
 use crate::optimizer::trust_bq::TrustBqResult;
 
+/// The gradient solver can deliberately snap to an equivalent covariance
+/// boundary. Keep that point on roundoff ties so the parameter vector and
+/// the certificate reflect the active set the solver accepted.
+fn prefer_logged_joint_candidate(logged: f64, returned: f64, used_score: bool) -> bool {
+    if !logged.is_finite() {
+        return false;
+    }
+    if used_score && returned.is_finite() {
+        let roundoff = 64.0 * f64::EPSILON * (1.0 + returned.abs());
+        logged < returned - roundoff
+    } else {
+        logged <= returned
+    }
+}
+
 fn normal_wald_two_sided_p_value(normal: &Normal, z: f64) -> f64 {
     2.0 * normal.sf(z.abs())
 }
@@ -1230,7 +1245,7 @@ impl GeneralizedLinearMixedModel {
         let logged_best_params = best_params.into_inner();
         let logged_best_fmin = best_fmin.get();
         let (mut params, candidate_objective) =
-            if logged_best_fmin.is_finite() && logged_best_fmin <= result.fmin {
+            if prefer_logged_joint_candidate(logged_best_fmin, result.fmin, used_score) {
                 (logged_best_params, logged_best_fmin)
             } else {
                 (to_x(&result.x), result.fmin)
@@ -3389,6 +3404,19 @@ mod centered_adoption_tests {
             objective += curvature.ln();
         }
         (objective, modes)
+    }
+
+    #[test]
+    fn score_solver_keeps_an_equivalent_snapped_boundary() {
+        let interior = 40_000.0;
+        let boundary = interior + 8.0 * f64::EPSILON * interior;
+        assert!(!prefer_logged_joint_candidate(interior, boundary, true));
+        assert!(prefer_logged_joint_candidate(
+            interior,
+            boundary + 1e-6,
+            true
+        ));
+        assert!(prefer_logged_joint_candidate(interior, boundary, false));
     }
 
     #[test]
