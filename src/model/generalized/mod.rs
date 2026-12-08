@@ -215,8 +215,17 @@ pub struct GlmmFitOptions {
     /// Optional evaluation budget for the profiled initializer of a joint fit.
     /// `None` preserves the shared `optimizer_control.max_feval` behavior.
     /// Does not cap PIRLS iterations, certification, or wall time. Refits retain it.
+    /// Unused when an `optimizer_control.start_theta` replaces the initializer.
     pub initializer_max_feval: Option<usize>,
     /// Optional audit-recorded optimizer controls.
+    ///
+    /// For a joint fit (`fast = false`), a `start_theta` replaces the
+    /// profiled fast-PIRLS initializer: one profiled PIRLS solve at that θ
+    /// supplies β and the joint optimizer starts from `(β̂(θ), θ)`
+    /// (`initializer_feval` is then 1). Refits of such a template start the
+    /// same way. No profiled optimum is computed, so an uncertified joint
+    /// stop is returned as the joint candidate rather than replaced by the
+    /// labelled fast-PIRLS fallback.
     pub optimizer_control: OptimizerControl,
     /// Optional throttled host progress/interrupt callback.
     pub progress_callback: Option<FitProgressCallback>,
