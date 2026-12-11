@@ -896,9 +896,9 @@ impl GeneralizedLinearMixedModel {
         // 1e-7, ftol_rel 1e-10: 3.4e-7 per accepted step at contraception's
         // deviance) let the local-radius FTOL stop land several 1e-7 high.
         let (ftol_abs, ftol_rel) = self.joint_ftol();
-        // Up to twelve parameters the model carries every cross term (at most
-        // 66 extra samples, a 90-sample model against a default budget of at
-        // least 1460), the stall stop uses the FTOL band with stable
+        // Up to twelve parameters the derivative-free model carries every
+        // cross term (at most 66 extra samples, a 90-sample model against
+        // a default budget of at least 1460), the stall stop uses the FTOL band with stable
         // parameters, and the stop is polished. These once applied only to
         // five to eight parameters; with a diagonal model and a 1e-6
         // statistical stall band the three-parameter rare-event Bernoulli
@@ -1006,9 +1006,22 @@ impl GeneralizedLinearMixedModel {
         let mut used_score = false;
         let mut start = initial_z;
         let scored = if try_score {
+            // A bounded diagonal sharing its column with a free loading is
+            // not even about zero. Only protect and snap the even coordinates.
+            let mut fraction_to_boundary = vec![false; n_beta];
+            fraction_to_boundary.extend(model.borrow().lmm.even_variance_coordinates());
+            // PIRLS already factored the working fixed-effect information.
+            // In z coordinates the deviance curvature is Tᵀ H T. Only use
+            // this approximation to start the search, never for inference.
+            let initial_hessian_block = model.borrow().joint_working_beta_hessian().and_then(|h| {
+                let t = transform.view((0, 0), (n_beta, n_beta));
+                let block = t.tr_mul(&(h * t));
+                matrix_is_finite_local(&block).then_some(block)
+            });
             let options = TrustBqOptions {
                 gradient_tolerance_rel: 1e-9,
-                fraction_to_boundary: lower_bounds_z.iter().map(|v| v.is_finite()).collect(),
+                initial_hessian_block,
+                fraction_to_boundary,
                 stationarity_objective_tolerance: Some((ftol_abs, ftol_rel)),
                 reseed_at_radius_stop: true,
                 ..pass_options(radius, JOINT_TRUST_BQ_FINAL_RADIUS, maxeval as usize)
@@ -1304,7 +1317,10 @@ impl GeneralizedLinearMixedModel {
             }
         }
 
-        if compact_joint_space && certificate.evidence.optimizer_stop.acceptable_stop {
+        // Score fits already tested stationarity. Keep the independent
+        // certificate and its failure-triggered polish below for all fits.
+        if !used_score && compact_joint_space && certificate.evidence.optimizer_stop.acceptable_stop
+        {
             if let Some(polished) =
                 me.polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 2.0e-2)
             {
@@ -1674,21 +1690,17 @@ impl GeneralizedLinearMixedModel {
             && self.link == LinkFunction::Logit
     }
 
-    // A gradient-model seed costs one probe per parameter. Preserve the
-    // short-budget behavior when there is too little room to use that model.
+    // A full gradient-model rebuild costs one probe per parameter. Preserve
+    // short-budget behavior even when the initial working block is available.
     fn score_budget_sufficient(&self, budget: i64) -> bool {
         budget <= 0 || budget > 2 * (self.beta.len() + self.theta.len()) as i64
     }
 
     pub(super) fn use_logit_score(&self, n_agq: usize) -> bool {
-        self.can_reuse_joint_factor(n_agq)
-            && self.beta.len() + self.theta.len() > 12
-            && self.lmm.reterms.iter().all(|term| {
-                term.inds
-                    .iter()
-                    .all(|slot| slot % term.vsize == slot / term.vsize)
-            })
-            && self.valid_logit_score_size()
+        // Even a compact interpolation model samples every parameter pair
+        // at every rebuild. Use the selected-inverse memory estimate for
+        // crossed logit models of all dimensions.
+        self.can_reuse_joint_factor(n_agq) && self.valid_logit_score_size()
     }
 
     pub(super) fn joint_glmm_deviance_at_params_for_hessian(

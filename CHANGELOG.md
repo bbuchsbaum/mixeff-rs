@@ -14,12 +14,14 @@ vs. `unstable-internals` surface inventory.
 
 ### Changed
 
-- Wide crossed binomial-logit models with independent random-effect variances
+- Crossed binomial-logit models, including those with correlated slopes,
   can use the analytic derivative of the full joint Laplace likelihood.
-  TrustBQ can start with a single PIRLS solve at the model's initial variance
-  parameters. Fixed-effect covariance uses central differences of the same
-  score over the active fixed and covariance parameters. The fit retains the
-  objective-based routes for unsupported designs and unavailable scores.
+  TrustBQ can start with a single PIRLS solve and reuse its fixed-effect
+  curvature to save one initial gradient evaluation per fixed effect.
+  Rebuilds still probe every parameter. Fixed-effect covariance uses central
+  differences of the full score over the active fixed and covariance
+  parameters. The fit retains the objective-based routes for unsupported
+  designs and unavailable scores.
 
 - Large crossed LMMs fit several times faster (GH #24). Dense blocks larger
   than 256 columns now use [faer](https://crates.io/crates/faer)'s parallel

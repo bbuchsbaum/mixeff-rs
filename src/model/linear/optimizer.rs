@@ -1821,7 +1821,7 @@ impl LinearMixedModel {
     /// diagonal entry of a covariance factor). ΛΛᵀ, and so the objective,
     /// depends on such a coordinate only through its square, so its gradient
     /// and cross-Hessian row vanish on the bound.
-    pub(super) fn even_variance_coordinates(&self) -> Vec<bool> {
+    pub(in crate::model) fn even_variance_coordinates(&self) -> Vec<bool> {
         self.parmap
             .iter()
             .map(|&(term, row, col)| {

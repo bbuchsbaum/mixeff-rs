@@ -7278,7 +7278,7 @@ fn glmm_verify_profiled_fallback_ignores_retained_initializer_budget() {
 
 /// Exercise the automatic crossed-logit route through fitting and deferred inference.
 #[test]
-fn wide_crossed_logit_uses_single_initializer_and_joint_score_inference() {
+fn compact_and_wide_crossed_logit_use_single_initializer_and_joint_score_inference() {
     let n = 1200;
     let mut rng = rand::rngs::StdRng::seed_from_u64(24);
     let mut data = DataFrame::new();
@@ -7303,33 +7303,110 @@ fn wide_crossed_logit_uses_single_initializer_and_joint_score_inference() {
     data.add_categorical("subject", subject).unwrap();
     data.add_categorical("item", item).unwrap();
     data.add_categorical("condition", condition).unwrap();
-    let formula = parse_formula("y ~ condition + (1 | subject) + (1 | item)").unwrap();
-    let mut model =
-        GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
-    model
-        .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
-        .unwrap();
-    let opt = model.opt_summary();
-    assert_eq!(opt.initializer_feval, Some(1));
-    assert_eq!(
-        opt.initializer_return_value.as_deref(),
-        Some("DEFAULT_THETA_PIRLS_BETA")
-    );
-    assert_eq!(opt.optimizer, Optimizer::TrustBq);
-    let artifact = model.try_compiler_artifact().unwrap();
-    let cert = artifact.optimizer_certificate.as_ref().unwrap();
-    assert!(cert.evidence.optimizer_stop.acceptable_stop);
-    assert!(cert.free_gradient_norm.unwrap() < 0.02);
-    assert!(cert.diagnostics.iter().any(|d| d
-        .message
-        .contains("used the analytic full joint-Laplace logit score")));
-    assert!(artifact
-        .fixed_effect_covariance_matrix
-        .as_ref()
-        .unwrap()
-        .notes
-        .iter()
-        .any(|note| note.contains("analytic")));
+    for formula in [
+        "y ~ 1 + (1 | subject) + (1 | item)",
+        "y ~ condition + (1 | subject) + (1 | item)",
+    ] {
+        let formula = parse_formula(formula).unwrap();
+        let mut model =
+            GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
+        model
+            .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
+            .unwrap();
+        let opt = model.opt_summary();
+        assert_eq!(opt.initializer_feval, Some(1));
+        assert_eq!(
+            opt.initializer_return_value.as_deref(),
+            Some("DEFAULT_THETA_PIRLS_BETA")
+        );
+        assert_eq!(opt.optimizer, Optimizer::TrustBq);
+        let artifact = model.try_compiler_artifact().unwrap();
+        let cert = artifact.optimizer_certificate.as_ref().unwrap();
+        assert!(cert.evidence.optimizer_stop.acceptable_stop);
+        assert!(cert.free_gradient_norm.unwrap() < 0.02);
+        assert!(cert.diagnostics.iter().any(|d| d
+            .message
+            .contains("used the analytic full joint-Laplace logit score")));
+        assert!(artifact
+            .fixed_effect_covariance_matrix
+            .as_ref()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.contains("analytic")));
+    }
+}
+
+/// Independent dense R reference starting at lme4 2.0.1's glmer fit.
+/// Solve Bᵀ(y - μ) = u to 1e-12 and differentiate the full deviance plus
+/// log|I + BᵀWB| with numDeriv Richardson steps (d = 0.02 and 0.01).
+/// The rank-one case omits the zero diagonal from the inverse Hessian,
+/// retaining its nonzero loading. The two SE estimates agree within 1e-7.
+#[test]
+fn compact_crossed_logit_score_matches_dense_reference_with_correlated_slopes() {
+    for (interior, deviance, loading, se) in [
+        (true, 1514.12225666, 0.33975524, [0.28517561, 0.21017881]),
+        (false, 1553.50284964, 0.32459869, [0.27228953, 0.11314956]),
+    ] {
+        let mut y = Vec::new();
+        let mut x = Vec::new();
+        let mut subject = Vec::new();
+        let mut item = Vec::new();
+        for s in 0..12 {
+            let a = ((s % 4) as f64 - 1.5) * 0.7;
+            let b = 0.45 * a
+                + if interior {
+                    ((s / 4) as f64 - 1.0) * 0.8
+                } else {
+                    0.0
+                };
+            for i in 0..9 {
+                for z in [-1.0, 1.0] {
+                    let eta = -0.35 + 0.5 * z + a + b * z + 0.21 * (i as f64 - 4.0);
+                    let successes = (6.0 / (1.0 + (-eta).exp())).round() as usize;
+                    for r in 0..6 {
+                        y.push(f64::from(r < successes));
+                        x.push(z);
+                        subject.push(format!("s{s}"));
+                        item.push(format!("i{i}"));
+                    }
+                }
+            }
+        }
+        let mut data = DataFrame::new();
+        data.add_numeric("y", y).unwrap();
+        data.add_numeric("x", x).unwrap();
+        data.add_categorical("s", subject).unwrap();
+        data.add_categorical("i", item).unwrap();
+        let formula = parse_formula("y ~ x + (1 + x | s) + (1 | i)").unwrap();
+        let mut model =
+            GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
+        assert_eq!(
+            model.lmm.even_variance_coordinates(),
+            [false, false, true, true]
+        );
+        model
+            .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
+            .unwrap();
+        let opt = model.opt_summary();
+        assert_eq!(opt.initializer_feval, Some(1));
+        assert_eq!(opt.optimizer, Optimizer::TrustBq);
+        assert!((opt.fmin - deviance).abs() < 1e-7, "{}", opt.fmin);
+        assert!((model.theta[1] - loading).abs() < 1e-5, "{:?}", model.theta);
+        assert_eq!(model.theta[2] == 0.0, !interior, "{:?}", model.theta);
+        let artifact = model.try_compiler_artifact().unwrap();
+        let cert = artifact.optimizer_certificate.as_ref().unwrap();
+        assert!(cert.evidence.optimizer_stop.acceptable_stop);
+        assert!(cert.free_gradient_norm.unwrap() < 0.02);
+        assert!(cert.diagnostics.iter().any(|d| d
+            .message
+            .contains("used the analytic full joint-Laplace logit score")));
+        let covariance = model.vcov();
+        for j in 0..2 {
+            let actual = covariance[(j, j)].sqrt();
+            assert!((actual - se[j]).abs() < 1e-5, "{actual} vs {}", se[j]);
+        }
+    }
 }
 
 /// GH#24 item 5: a caller-supplied θ replaces the profiled initializer (one
