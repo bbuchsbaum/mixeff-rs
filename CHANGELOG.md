@@ -12,6 +12,11 @@ vs. `unstable-internals` surface inventory.
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-11
+
+This candidate speeds up crossed mixed models and improves joint GLMM
+convergence checks. The serialized schema versions are unchanged.
+
 ### Changed
 
 - Crossed binomial-logit models, including those with correlated slopes,
@@ -108,6 +113,8 @@ vs. `unstable-internals` surface inventory.
 ### Changed
 
 - `Cargo.lock`: `cobyla` 1.0.0 → 1.0.2 (1.0.0 does not compile for wasm32).
+- The minimum `serde_json` version is now 1.0.157 so downstream builds
+  also pick up the JSON validation fixes when refreshing an older lockfile.
 
 ## [1.0.0-rc.6] - 2026-11-13
 
@@ -865,7 +872,9 @@ API framing, the inference surface, and release infrastructure.
   GLMM profile likelihood are explicitly **out of scope for 1.0** and tracked
   as post-1.0 work.
 
-[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.5...HEAD
+[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.7...HEAD
+[1.0.0-rc.7]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.6...v1.0.0-rc.7
+[1.0.0-rc.6]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.5...v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.4...v1.0.0-rc.5
 [1.0.0-rc.4]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.2...v1.0.0-rc.3

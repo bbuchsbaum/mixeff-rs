@@ -1390,15 +1390,14 @@ impl SelectedInverse {
         right_term: usize,
         right_index: usize,
     ) -> f64 {
-        if left_term == 0 && right_term == 0 && self.leading_levels.is_some() {
+        if let (0, 0, Some(levels)) = (left_term, right_term, &self.leading_levels) {
             let s = self.leading_vsize;
             assert_eq!(
                 left_index / s,
                 right_index / s,
                 "selected inverse lacks cross-level leading entries"
             );
-            return self.leading_levels.as_ref().expect("checked above")
-                [(left_index / s) * s * s + (left_index % s) * s + right_index % s];
+            return levels[(left_index / s) * s * s + (left_index % s) * s + right_index % s];
         }
         if left_term >= right_term {
             self.dense[left_term][right_term][(left_index, right_index)]
