@@ -62,6 +62,9 @@ default = ["nlopt", "parallel"]
 # rayon/spindle dependency stack; wasm32 is sequential either way.
 # `MIXEFF_NUM_THREADS` caps the threads at run time.
 parallel = ["faer/rayon"]
+# Embedding hosts can opt in to a private pool per fit. Without `parallel`,
+# all unscoped work (including bootstrap workers) stays sequential.
+scoped-parallel = ["faer/rayon", "dep:rayon"]
 # Enables NLopt (BOBYQA / large-θ paths and optional GLMM optimizer parity).
 # This is the default release optimizer path because it is substantially more
 # iteration-efficient on vector and crossed LMMs. Dependency-light builds can
