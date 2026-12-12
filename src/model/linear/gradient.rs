@@ -1074,11 +1074,18 @@ impl ProfiledGradientInputs<'_> {
 
         for j in (0..k).rev() {
             let l_jj = &self.l_blocks[block_index(j, j)];
+            let levels_only = j == 0 && leading_level_structured;
+            if j + 1 == k && !levels_only {
+                // No Schur correction for the last block. Form its symmetric
+                // inverse directly, without a full zero work matrix.
+                dense[j][j] = inverse_from_cholesky(l_jj);
+                continue;
+            }
             // The leading level-structured block never needs its dense
             // inverse (only its level-diagonal selected-inverse blocks are
             // formed); every other diagonal block does, whatever its storage
             // (a nested design keeps later blocks (block-)diagonal too).
-            let l_jj_inv = if j == 0 && leading_level_structured {
+            let l_jj_inv = if levels_only {
                 None
             } else {
                 Some(dense_lower_inverse(l_jj))
@@ -1098,16 +1105,13 @@ impl ProfiledGradientInputs<'_> {
                     }
                 }
                 let z_ij = if i == j {
-                    // Z_jj = (L_jjᵀ⁻¹ − W) L_jj⁻¹, one product.
+                    // Z_jj = (L_jjᵀ⁻¹ − W) L_jj⁻¹.
                     let l_inv = l_jj_inv
                         .as_ref()
                         .expect("dense diagonal block has an inverse");
                     // (L⁻ᵀ − W) L⁻¹ = L⁻ᵀL⁻¹ − W L⁻¹.
-                    let mut z = DMatrix::zeros(sizes[j], sizes[j]);
-                    super::dense_kernels::gemm_acc(&mut z, 1.0, l_inv, true, l_inv, false);
-                    if j + 1 < k {
-                        super::dense_kernels::gemm_acc(&mut z, -1.0, &w, false, l_inv, false);
-                    }
+                    let mut z = super::dense_kernels::lower_inverse_gram(l_inv);
+                    super::dense_kernels::gemm_acc(&mut z, -1.0, &w, false, l_inv, false);
                     z
                 } else {
                     w.neg_mut();
@@ -1534,6 +1538,10 @@ fn lower_inverse_flat(get: impl Fn(usize, usize) -> f64, n: usize, out: &mut [f6
 /// substitution instead of recursing.
 const LOWER_INVERSE_BASE_ORDER: usize = 64;
 
+fn inverse_from_cholesky(block: &MatrixBlock) -> DMatrix<f64> {
+    super::dense_kernels::lower_inverse_gram(&dense_lower_inverse(block))
+}
+
 /// Dense inverse of a lower-triangular block.
 fn dense_lower_inverse(block: &MatrixBlock) -> DMatrix<f64> {
     with_dense_block(block, |l| {
@@ -1706,19 +1714,23 @@ fn right_divide_by_lower(w: &mut DMatrix<f64>, l: &MatrixBlock, l_inv: Option<&D
         }
         MatrixBlock::BlockDiagonal(blocks) => {
             let mut offset = 0;
-            let mut reciprocals = Vec::new();
+            let rows = w.nrows();
             for block in blocks {
                 let s = block.nrows();
-                reciprocals.clear();
-                reciprocals.extend((0..s).map(|c| guarded_div(1.0, block[(c, c)])));
-                // Per row: solve L_ℓᵀ xᵀ = w_rowᵀ on the level's columns.
-                for row in 0..w.nrows() {
-                    for c in (0..s).rev() {
-                        let mut value = w[(row, offset + c)];
-                        for m in (c + 1)..s {
-                            value -= block[(m, c)] * w[(row, offset + m)];
+                // Back-substitute a whole contiguous column at a time.
+                for c in (0..s).rev() {
+                    let start = (offset + c) * rows;
+                    let (column, solved) = w.as_mut_slice()[start..].split_at_mut(rows);
+                    for m in (c + 1)..s {
+                        let factor = block[(m, c)];
+                        let base = (m - c - 1) * rows;
+                        for (value, &x) in column.iter_mut().zip(&solved[base..base + rows]) {
+                            *value -= factor * x;
                         }
-                        w[(row, offset + c)] = value * reciprocals[c];
+                    }
+                    let reciprocal = guarded_div(1.0, block[(c, c)]);
+                    for value in column {
+                        *value *= reciprocal;
                     }
                 }
                 offset += s;

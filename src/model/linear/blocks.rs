@@ -390,6 +390,19 @@ pub(crate) fn subtract_block_matvec(dst: &mut [f64], l: &MatrixBlock, v: &[f64])
     debug_assert_eq!(dst.len(), l.nrows());
     debug_assert_eq!(v.len(), l.ncols());
     match l {
+        MatrixBlock::Dense(mat) if mat.nrows() > super::dense_kernels::DENSE_BLOCKED_MIN_DIM => {
+            // Stream the columns instead of jumping across the matrix for
+            // each row. Keep the dot products separate from the subtraction.
+            let mut dots = vec![0.0; dst.len()];
+            for (column, &scale) in mat.as_slice().chunks_exact(mat.nrows()).zip(v) {
+                for (dot, &entry) in dots.iter_mut().zip(column) {
+                    *dot += entry * scale;
+                }
+            }
+            for (value, dot) in dst.iter_mut().zip(dots) {
+                *value -= dot;
+            }
+        }
         MatrixBlock::Dense(mat) => {
             for (row, dst_row) in dst.iter_mut().enumerate() {
                 let mut dot = 0.0;
@@ -3297,21 +3310,27 @@ pub(super) fn rdiv_lower_transpose(a: &mut MatrixBlock, l: &MatrixBlock) {
                             continue;
                         }
 
-                        // Solve the s-column slice of A against L_k
+                        // Solve the s-column slice of A against L_k. Walk
+                        // each previously solved column in storage order.
+                        let rows = a_mat.nrows();
                         for j in 0..s {
                             let cj = col_offset + j;
+                            let (prev, rest) = a_mat.as_mut_slice().split_at_mut(cj * rows);
+                            let column = &mut rest[..rows];
                             if l_blk[(j, j)].abs() < BLOCK_TRIANGULAR_SOLVE_ZERO_TOLERANCE {
-                                for i in 0..a_mat.nrows() {
-                                    a_mat[(i, cj)] = 0.0;
-                                }
+                                column.fill(0.0);
                                 continue;
                             }
-                            for i in 0..a_mat.nrows() {
-                                let mut val = a_mat[(i, cj)];
-                                for k in 0..j {
-                                    val -= a_mat[(i, col_offset + k)] * l_blk[(j, k)];
+                            for k in 0..j {
+                                let start = (col_offset + k) * rows;
+                                let scale = l_blk[(j, k)];
+                                for (value, &x) in column.iter_mut().zip(&prev[start..start + rows])
+                                {
+                                    *value -= x * scale;
                                 }
-                                a_mat[(i, cj)] = val / l_blk[(j, j)];
+                            }
+                            for value in column {
+                                *value /= l_blk[(j, j)];
                             }
                         }
                         col_offset += s;
@@ -3840,6 +3859,7 @@ mod sparse_product_paths {
             let blocks = [
                 MatrixBlock::Sparse(random_sparse(&mut rng, m, n, 0.3)),
                 MatrixBlock::Dense(random_dense(&mut rng, m, n)),
+                MatrixBlock::Dense(random_dense(&mut rng, 273, n)),
                 MatrixBlock::Diagonal(random_dense(&mut rng, m, 1).column(0).into_owned()),
                 MatrixBlock::BlockDiagonal(vec![
                     random_dense(&mut rng, 2, 2),

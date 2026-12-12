@@ -46,15 +46,28 @@ pub(super) const DENSE_PANEL_WIDTH: usize = 96;
 /// downdate is used instead of one full gemm.
 const SYRK_MIN_INNER_DIM: usize = 16;
 
-/// Parallelism for the faer kernels on large dense blocks.
+// Keep host callbacks on the caller. Only these six numeric operations
+// may cross into a fit's Rayon pool.
+#[inline]
+fn run_kernel<T: Send>(kernel: impl FnOnce(faer::Par) -> T + Send) -> T {
+    #[cfg(all(feature = "scoped-parallel", not(target_arch = "wasm32")))]
+    {
+        crate::threading::run(faer_par, kernel)
+    }
+    #[cfg(not(all(feature = "scoped-parallel", not(target_arch = "wasm32"))))]
+    {
+        kernel(faer_par())
+    }
+}
+
+/// Fallback for large dense blocks outside a host scope.
 ///
 /// With the `parallel` feature on a native target, rayon with
 /// `MIXEFF_NUM_THREADS` threads (read once; unset, empty or `0` means
 /// rayon's default, all cores, which itself honours `RAYON_NUM_THREADS`).
-/// `MIXEFF_NUM_THREADS=1` makes the kernels sequential; hosts that must cap
-/// CPU use (an R package under `R CMD check`) set it before the first fit.
+/// `MIXEFF_NUM_THREADS=1` makes unscoped kernels sequential.
 /// Without the feature, and always on wasm32, the kernels are sequential.
-pub(crate) fn faer_par() -> faer::Par {
+fn faer_par() -> faer::Par {
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
         faer::Par::Seq
@@ -108,14 +121,9 @@ pub(super) fn gemm_acc(
         } else {
             faer_ref(b)
         };
-        faer::linalg::matmul::matmul(
-            faer_mut(dst),
-            faer::Accum::Add,
-            a_ref,
-            b_ref,
-            alpha,
-            faer_par(),
-        );
+        run_kernel(|par| {
+            faer::linalg::matmul::matmul(faer_mut(dst), faer::Accum::Add, a_ref, b_ref, alpha, par);
+        });
         return;
     }
     match (transpose_a, transpose_b) {
@@ -135,12 +143,43 @@ pub(super) fn faer_lower_inverse(l: &DMatrix<f64>, zero_tol: f64) -> Option<DMat
         return None;
     }
     let mut inv = DMatrix::<f64>::zeros(n, n);
-    faer::linalg::triangular_inverse::invert_lower_triangular(
-        faer_mut(&mut inv),
-        faer_ref(l),
-        faer_par(),
-    );
+    run_kernel(|par| {
+        faer::linalg::triangular_inverse::invert_lower_triangular(
+            faer_mut(&mut inv),
+            faer_ref(l),
+            par,
+        );
+    });
     Some(inv)
+}
+
+/// Form L⁻ᵀ L⁻¹ from a lower-triangular inverse. The selected-inverse
+/// recursion reads both triangles, but only one needs to be computed.
+pub(super) fn lower_inverse_gram(inv: &DMatrix<f64>) -> DMatrix<f64> {
+    use faer::linalg::matmul::triangular::{matmul, BlockStructure};
+    let n = inv.nrows();
+    debug_assert_eq!(n, inv.ncols());
+    let mut gram = DMatrix::zeros(n, n);
+    if n <= DENSE_BLOCKED_MIN_DIM {
+        gemm_acc(&mut gram, 1.0, inv, true, inv, false);
+        return gram;
+    }
+    let lower = faer_ref(inv);
+    run_kernel(|par| {
+        matmul(
+            faer_mut(&mut gram),
+            BlockStructure::TriangularLower,
+            faer::Accum::Replace,
+            lower.transpose(),
+            BlockStructure::TriangularUpper,
+            lower,
+            BlockStructure::TriangularLower,
+            1.0,
+            par,
+        );
+    });
+    gram.fill_upper_triangle_with_lower_triangle();
+    gram
 }
 
 fn faer_ref(m: &DMatrix<f64>) -> faer::MatRef<'_, f64> {
@@ -185,21 +224,23 @@ fn faer_cholesky_lower_in_place(mat: &mut DMatrix<f64>) -> bool {
     use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::cholesky::llt::factor;
     let n = mat.nrows();
-    let par = faer_par();
     let mut work = mat.clone();
-    let mut mem = MemBuffer::new(factor::cholesky_in_place_scratch::<f64>(
-        n,
-        par,
-        Default::default(),
-    ));
-    let factored = factor::cholesky_in_place(
-        faer_mut(&mut work),
-        Default::default(),
-        par,
-        MemStack::new(&mut mem),
-        Default::default(),
-    );
-    if factored.is_ok() {
+    let ok = run_kernel(|par| {
+        let mut mem = MemBuffer::new(factor::cholesky_in_place_scratch::<f64>(
+            n,
+            par,
+            Default::default(),
+        ));
+        let factored = factor::cholesky_in_place(
+            faer_mut(&mut work),
+            Default::default(),
+            par,
+            MemStack::new(&mut mem),
+            Default::default(),
+        );
+        factored.is_ok()
+    });
+    if ok {
         *mat = work;
         true
     } else {
@@ -300,10 +341,11 @@ pub(super) fn dense_rdiv_lower_transpose_in_place(a: &mut DMatrix<f64>, l: &DMat
     }
     if (0..n).all(|j| l[(j, j)].abs() >= BLOCK_TRIANGULAR_SOLVE_ZERO_TOLERANCE) {
         // A L⁻ᵀ = (L⁻¹ Aᵀ)ᵀ: one triangular solve on the transposed view.
-        let par = faer_par();
-        let l_ref = faer_ref(l);
-        let at = faer_mut(a).transpose_mut();
-        faer::linalg::triangular_solve::solve_lower_triangular_in_place(l_ref, at, par);
+        run_kernel(|par| {
+            let l_ref = faer_ref(l);
+            let at = faer_mut(a).transpose_mut();
+            faer::linalg::triangular_solve::solve_lower_triangular_in_place(l_ref, at, par);
+        });
         return;
     }
     let m = a.nrows();
@@ -389,17 +431,19 @@ pub(super) fn symmetric_rank_k_downdate_lower(c: &mut DMatrix<f64>, a: &DMatrix<
     // One lower-triangular product (faer's syrk equivalent): only the lower
     // triangle of C, diagonal included, is written.
     let a_ref = faer_ref(a);
-    matmul(
-        faer_mut(c),
-        BlockStructure::TriangularLower,
-        faer::Accum::Add,
-        a_ref,
-        BlockStructure::Rectangular,
-        a_ref.transpose(),
-        BlockStructure::Rectangular,
-        -1.0,
-        faer_par(),
-    );
+    run_kernel(|par| {
+        matmul(
+            faer_mut(c),
+            BlockStructure::TriangularLower,
+            faer::Accum::Add,
+            a_ref,
+            BlockStructure::Rectangular,
+            a_ref.transpose(),
+            BlockStructure::Rectangular,
+            -1.0,
+            par,
+        );
+    });
 }
 
 #[cfg(test)]
@@ -630,6 +674,24 @@ mod tests {
                 let diff = (&new - &old).amax() / scale;
                 assert!(diff < 1e-12, "m={m} n={n}: diff {diff:e}");
             }
+        }
+    }
+
+    #[test]
+    fn inverse_gram_matches_dense_product_across_panel_boundary() {
+        let mut rng = StdRng::seed_from_u64(153);
+        for n in [DENSE_BLOCKED_MIN_DIM, DENSE_BLOCKED_MIN_DIM + 13] {
+            let inv = DMatrix::from_fn(n, n, |i, j| {
+                if i < j || j % 23 == 0 {
+                    0.0
+                } else {
+                    rng.gen::<f64>() - 0.5
+                }
+            });
+            let expected = inv.tr_mul(&inv);
+            let actual = lower_inverse_gram(&inv);
+            assert!((&actual - expected).amax() < 1e-12);
+            assert_eq!(actual, actual.transpose());
         }
     }
 

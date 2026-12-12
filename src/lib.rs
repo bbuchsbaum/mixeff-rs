@@ -166,6 +166,10 @@ pub(crate) mod linalg;
 pub mod model;
 mod optimizer;
 pub(crate) mod parallel;
+#[cfg(all(feature = "scoped-parallel", not(target_arch = "wasm32")))]
+mod threading;
+#[cfg(all(feature = "scoped-parallel", not(target_arch = "wasm32")))]
+pub use threading::with_dense_threads;
 
 #[cfg(feature = "unstable-internals")]
 pub mod pathology;
