@@ -67,6 +67,10 @@ struct LinearSnapshot {
     basis: BasisWitness,
 }
 
+impl crate::model::snapshot::SnapshotPayload for LinearSnapshot {
+    const KIND: &'static str = "lmm";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LinearSnapshotKind {
@@ -98,10 +102,9 @@ struct RandomBasisWitness {
 }
 
 impl LinearMixedModel {
-    /// Serialize a completed LMM as an opaque snapshot for a matching engine
-    /// source/build configuration.
-    /// It stores construction inputs, current response, and fitted state; it
-    /// is not a cross-version interchange format.
+    /// Serialize a fitted LMM in the versioned fitted-state format.
+    /// The snapshot includes training data. Keep it as private as the original data.
+    /// Compatible readers reconstruct the design and verify the saved solution.
     pub fn snapshot_json(&self) -> Result<String> {
         self.snapshot_json_for(LinearSnapshotKind::StandaloneLmm)
     }

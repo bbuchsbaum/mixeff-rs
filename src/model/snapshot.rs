@@ -1,9 +1,7 @@
-//! Versioned, engine-owned fitted-state persistence primitives.
-//!
-//! Payloads are deliberately opaque implementation records. They are
-//! accepted only with matching engine source and build configuration, followed
-//! by numerical reconstruction checks. This is not a portable interchange
-//! format or an assertion of identical linked dependency/native binaries.
+//! Versioned, engine-owned fitted state. The wire version and model kind
+//! select the reader. Writer identity is checksummed provenance. The model
+//! must still reconstruct and verify its design and numerical witnesses
+//! before any native query can use it.
 
 use std::sync::Arc;
 
@@ -20,7 +18,8 @@ use crate::model::data::{CategoricalContrast, DataFrame};
 include!(concat!(env!("OUT_DIR"), "/snapshot_engine.rs"));
 
 pub(crate) const SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
-pub(crate) const SNAPSHOT_SCHEMA_NAME: &str = "mixeff-rs.fitted-state";
+pub(crate) const SNAPSHOT_SCHEMA_NAME: &str = "mixeff-rs.portable-fitted-state";
+const LEGACY_SCHEMA_NAME: &str = "mixeff-rs.fitted-state";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TrainingRecipe {
@@ -100,6 +99,8 @@ pub(crate) fn feature_identity() -> String {
     for (name, on) in [
         ("nlopt", cfg!(feature = "nlopt")),
         ("prima", cfg!(feature = "prima")),
+        ("parallel", cfg!(feature = "parallel")),
+        ("scoped-parallel", cfg!(feature = "scoped-parallel")),
         ("unstable-internals", cfg!(feature = "unstable-internals")),
         ("rayon", cfg!(feature = "rayon")),
         ("faer-backend", cfg!(feature = "faer-backend")),
@@ -111,7 +112,12 @@ pub(crate) fn feature_identity() -> String {
     enabled.join(",")
 }
 
-pub(crate) fn encode_snapshot<T: Serialize>(payload: &T) -> Result<String> {
+/// Stable on the wire even when implementation types move or are renamed.
+pub(crate) trait SnapshotPayload {
+    const KIND: &'static str;
+}
+
+pub(crate) fn encode_snapshot<T: Serialize + SnapshotPayload>(payload: &T) -> Result<String> {
     finite::validate(payload).map_err(|error| MixedModelError::Unsupported(error.to_string()))?;
     let mut envelope = SnapshotEnvelope {
         schema_name: SNAPSHOT_SCHEMA_NAME.to_string(),
@@ -123,7 +129,7 @@ pub(crate) fn encode_snapshot<T: Serialize>(payload: &T) -> Result<String> {
         profile: SNAPSHOT_ENGINE_PROFILE.to_string(),
         rustc: SNAPSHOT_ENGINE_RUSTC.to_string(),
         rustflags: SNAPSHOT_ENGINE_RUSTFLAGS.to_string(),
-        model_kind: std::any::type_name::<T>().to_string(),
+        model_kind: T::KIND.to_string(),
         payload_json: serde_json::to_string(payload).map_err(json_error)?,
         sha256: String::new(),
     };
@@ -131,36 +137,35 @@ pub(crate) fn encode_snapshot<T: Serialize>(payload: &T) -> Result<String> {
     serde_json::to_string(&envelope).map_err(json_error)
 }
 
-pub(crate) fn decode_snapshot<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
+pub(crate) fn decode_snapshot<T: serde::de::DeserializeOwned + SnapshotPayload>(
+    json: &str,
+) -> Result<T> {
     let envelope: SnapshotEnvelope = serde_json::from_str(json).map_err(json_error)?;
-    if envelope.schema_name != SNAPSHOT_SCHEMA_NAME
-        || envelope.schema_version != SNAPSHOT_SCHEMA_VERSION
-    {
-        return Err(MixedModelError::Unsupported(format!(
-            "snapshot schema {} is incompatible with schema {}",
-            envelope.schema_version, SNAPSHOT_SCHEMA_VERSION
-        )));
-    }
-    if envelope.crate_version != env!("CARGO_PKG_VERSION")
-        || envelope.engine_source_hash != SNAPSHOT_ENGINE_SOURCE_HASH
-        || envelope.features != feature_identity()
-        || envelope.target != SNAPSHOT_ENGINE_TARGET
-        || envelope.profile != SNAPSHOT_ENGINE_PROFILE
-        || envelope.rustc != SNAPSHOT_ENGINE_RUSTC
-        || envelope.rustflags != SNAPSHOT_ENGINE_RUSTFLAGS
-        || envelope.model_kind != std::any::type_name::<T>()
-    {
-        return Err(MixedModelError::Unsupported(
-            "snapshot model kind, engine source, or build configuration is incompatible"
-                .to_string(),
-        ));
-    }
     if envelope.sha256 != digest(&envelope)? {
         return Err(MixedModelError::InvalidArgument(
             "snapshot integrity checksum mismatch".to_string(),
         ));
     }
-    serde_json::from_str(&envelope.payload_json).map_err(json_error)
+    // Dispatch explicitly. Never infer compatibility from an engine version
+    // or feed an unknown revision to a permissive serde reader.
+    match (envelope.schema_name.as_str(), envelope.schema_version.as_str()) {
+        (SNAPSHOT_SCHEMA_NAME, SNAPSHOT_SCHEMA_VERSION) => {
+            if envelope.model_kind != T::KIND {
+                return Err(MixedModelError::InvalidArgument(format!(
+                    "expected {} snapshot, got {}", T::KIND, envelope.model_kind
+                )));
+            }
+            serde_json::from_str(&envelope.payload_json).map_err(json_error)
+        }
+        (LEGACY_SCHEMA_NAME, "1.0.0") => Err(MixedModelError::Unsupported(format!(
+            "legacy build-specific snapshot from mixeff-rs {} requires its original build. Stored results remain readable. Refit explicitly to create a new fit",
+            envelope.crate_version
+        ))),
+        (name, version) => Err(MixedModelError::Unsupported(format!(
+            "unsupported fitted-state schema {name} {version} from mixeff-rs {}. This reader supports {SNAPSHOT_SCHEMA_NAME} {SNAPSHOT_SCHEMA_VERSION}",
+            envelope.crate_version
+        ))),
+    }
 }
 
 fn json_error(error: serde_json::Error) -> MixedModelError {
@@ -191,6 +196,16 @@ fn digest(envelope: &SnapshotEnvelope) -> Result<String> {
 mod tests {
     use super::*;
 
+    impl SnapshotPayload for crate::compiler::OptimizerCertificate {
+        const KIND: &'static str = "test-certificate";
+    }
+    impl SnapshotPayload for Vec<f64> {
+        const KIND: &'static str = "test-numbers";
+    }
+    impl SnapshotPayload for Vec<String> {
+        const KIND: &'static str = "test-strings";
+    }
+
     #[test]
     fn snapshot_integrity_covers_exact_payload_bytes_and_model_kind() {
         let json = encode_snapshot(&vec![0.12345678901234568_f64]).unwrap();
@@ -202,7 +217,48 @@ mod tests {
         envelope.payload_json = "[0.2]".into();
         assert!(decode_snapshot::<Vec<f64>>(&serde_json::to_string(&envelope).unwrap()).is_err());
         assert!(decode_snapshot::<Vec<String>>(&json).is_err());
-        assert!(encode_snapshot(&Some(f64::NAN)).is_err());
+        assert!(encode_snapshot(&vec![f64::NAN]).is_err());
+    }
+
+    #[test]
+    fn writer_identity_is_provenance_but_format_and_kind_are_mandatory() {
+        let json = encode_snapshot(&vec![1.0]).unwrap();
+        let mut e: SnapshotEnvelope = serde_json::from_str(&json).unwrap();
+        let flags: Vec<_> = e.features.split(',').collect();
+        assert_eq!(flags.contains(&"parallel"), cfg!(feature = "parallel"));
+        assert_eq!(
+            flags.contains(&"scoped-parallel"),
+            cfg!(feature = "scoped-parallel")
+        );
+        let read = |e: &mut SnapshotEnvelope| {
+            e.sha256 = digest(e).unwrap();
+            decode_snapshot::<Vec<f64>>(&serde_json::to_string(e).unwrap())
+        };
+        e.crate_version = "1.0.0".into();
+        e.engine_source_hash = "other".into();
+        e.features = "other".into();
+        e.target = "other".into();
+        e.profile = "other".into();
+        e.rustc = "other".into();
+        e.rustflags = "other".into();
+        assert_eq!(read(&mut e).unwrap(), vec![1.0]);
+        e.model_kind = "wrong".into();
+        assert!(read(&mut e).is_err());
+        e.model_kind = "test-numbers".into();
+        assert_eq!(e.schema_name, "mixeff-rs.portable-fitted-state");
+        assert_eq!(e.schema_version, "1.0.0");
+        e.schema_name = "mixeff-rs.fitted-state".into();
+        assert!(read(&mut e)
+            .unwrap_err()
+            .to_string()
+            .contains("original build"));
+        e.schema_name = "unknown".into();
+        assert!(matches!(read(&mut e), Err(MixedModelError::Unsupported(_))));
+        e.schema_name = SNAPSHOT_SCHEMA_NAME.into();
+        for version in ["1.0.1", "1.1.0", "2.0.0"] {
+            e.schema_version = version.into();
+            assert!(matches!(read(&mut e), Err(MixedModelError::Unsupported(_))));
+        }
     }
 
     #[test]

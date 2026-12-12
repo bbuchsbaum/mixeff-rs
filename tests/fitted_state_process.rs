@@ -92,8 +92,7 @@ fn assert_json_close(actual: &Value, expected: &Value, path: &str) {
     }
 }
 
-#[test]
-fn snapshots_support_post_fit_queries_in_a_fresh_process() {
+fn fit_pair() -> (LinearMixedModel, GeneralizedLinearMixedModel) {
     let data = data();
     let mut lmm =
         LinearMixedModel::new(parse_formula("y ~ x + (1 | group)").unwrap(), &data, None).unwrap();
@@ -106,10 +105,16 @@ fn snapshots_support_post_fit_queries_in_a_fresh_process() {
     )
     .unwrap();
     glmm.fit_with_options(false, 1, false).unwrap();
+    (lmm, glmm)
+}
+
+#[test]
+fn snapshots_support_post_fit_queries_in_a_fresh_process() {
+    let (lmm, glmm) = fit_pair();
     let expected = json!({"lmm": lmm_results(&lmm), "glmm": glmm_results(&glmm)});
     let snapshots =
         json!({"lmm": lmm.snapshot_json().unwrap(), "glmm": glmm.snapshot_json().unwrap()});
-    drop((lmm, glmm, data));
+    drop((lmm, glmm));
     let directory = std::env::temp_dir().join(format!(
         "mixeff-restore-process-{}-{}",
         std::process::id(),
@@ -154,4 +159,68 @@ fn restored_process_child() {
         GeneralizedLinearMixedModel::restore_json(snapshots["glmm"].as_str().unwrap()).unwrap();
     assert_json_close(&lmm_results(&lmm), &expected["lmm"], "lmm");
     assert_json_close(&glmm_results(&glmm), &expected["glmm"], "glmm");
+}
+
+// Compare statistical outputs, not the current version of the reporting schema.
+fn durable_queries(lmm: &LinearMixedModel, glmm: &GeneralizedLinearMixedModel) -> Value {
+    let mut results = json!({"lmm": lmm_results(lmm), "glmm": glmm_results(glmm)});
+    for key in ["lmm", "glmm"] {
+        let fields = results[key].as_object_mut().unwrap();
+        fields.remove("summary");
+        fields.remove("inference");
+    }
+    results
+}
+
+#[test]
+#[ignore = "maintainer only: write a new release fixture, never overwrite a baseline"]
+fn freeze_fitted_state() {
+    let directory =
+        std::path::PathBuf::from("tests/fixtures/fitted-state").join(env!("CARGO_PKG_VERSION"));
+    std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    let (lmm, glmm) = fit_pair();
+    for (file, contents) in [
+        ("lmm.json", lmm.snapshot_json().unwrap()),
+        ("glmm.json", glmm.snapshot_json().unwrap()),
+        ("expected.json", durable_queries(&lmm, &glmm).to_string()),
+    ] {
+        std::fs::write(directory.join(file), contents).unwrap();
+    }
+}
+
+#[test]
+fn frozen_writers_preserve_post_fit_queries() {
+    let root = std::path::Path::new("tests/fixtures/fitted-state");
+    assert!(root.join("1.0.0-rc.8").is_dir());
+    for entry in std::fs::read_dir(root).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let lmm = LinearMixedModel::restore_json(&read("lmm.json")).unwrap();
+        let glmm = GeneralizedLinearMixedModel::restore_json(&read("glmm.json")).unwrap();
+        let mut expected: Value = serde_json::from_str(&read("expected.json")).unwrap();
+        let mut actual = durable_queries(&lmm, &glmm);
+        for key in ["lmm", "glmm"] {
+            // A newly computed variance table identifies its reader. Check
+            // that provenance separately from the saved statistical values.
+            let writer: Value = serde_json::from_str(&read(&format!("{key}.json"))).unwrap();
+            assert_eq!(
+                expected[key]["uncertainty"]["crate_version"],
+                writer["crate_version"]
+            );
+            assert_eq!(
+                actual[key]["uncertainty"]["crate_version"],
+                env!("CARGO_PKG_VERSION")
+            );
+            for results in [&mut expected, &mut actual] {
+                let table = results[key]["uncertainty"].as_object_mut().unwrap();
+                table.remove("crate_version");
+                table.remove("notes");
+            }
+        }
+        assert_json_close(&actual, &expected, &dir.display().to_string());
+    }
 }

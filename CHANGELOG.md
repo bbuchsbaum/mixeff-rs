@@ -12,6 +12,19 @@ vs. `unstable-internals` surface inventory.
 
 ## [Unreleased]
 
+## [1.0.0-rc.8] - 2026-12-12
+
+- Added `with_dense_threads` behind the native `scoped-parallel` feature.
+  Hosts can set a thread budget per fit. Dense kernels use a private Rayon
+  pool while progress and interrupt callbacks stay on the calling thread.
+- Reduced work in dense crossed-model factorizations, solves and GLMM
+  conditional-mode scoring. Floating-point rounding can differ. The optimizer
+  defaults and convergence thresholds are unchanged.
+- Introduced `mixeff-rs.portable-fitted-state` version `1.0.0`. Compatible
+  readers verify and restore saved LMMs and GLMMs without refitting.
+  Snapshots written by RC7 and earlier require the original build.
+  See VERSIONING.md §2.D.
+
 ## [1.0.0-rc.7] - 2026-12-11
 
 This candidate speeds up crossed mixed models and improves joint GLMM
@@ -872,7 +885,8 @@ API framing, the inference surface, and release infrastructure.
   GLMM profile likelihood are explicitly **out of scope for 1.0** and tracked
   as post-1.0 work.
 
-[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.7...HEAD
+[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.8...HEAD
+[1.0.0-rc.8]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.7...v1.0.0-rc.8
 [1.0.0-rc.7]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.6...v1.0.0-rc.7
 [1.0.0-rc.6]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.5...v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.4...v1.0.0-rc.5

@@ -169,6 +169,44 @@ Rules:
   covered and may change without a crate MAJOR. Downstream code must not
   deserialize them under a stability expectation.
 
+#### Saved fits across releases
+
+Starting with crate 1.0, later 1.x readers must restore supported fitted
+LMMs and GLMMs saved by earlier 1.x writers. This covers the opaque
+`mixeff-rs.portable-fitted-state` format used by `snapshot_json` and `restore_json`.
+RC8 introduces portable revision `1.0.0`. The older `mixeff-rs.fitted-state`
+format also used `1.0.0` and requires the original engine build. Readers
+must check both identifiers. Older engines need not read newer formats.
+
+The saved model includes training data. Treat it as confidential. SHA-256
+detects accidental changes and does not authenticate an untrusted file.
+The crate version, source hash, features, target, profile, compiler and flags
+record who wrote the file. They do not determine compatibility. Model kinds
+use stable wire names (`lmm` and `glmm`). A GLMM includes a separately
+validated working LMM, which cannot be opened as a standalone fit.
+
+Restoration reconstructs the design and installs the recorded solution
+without optimizing. It verifies the design basis, parameter mapping,
+coefficients and objective, plus the GLMM linear predictor and means.
+An unknown format, corrupt record or failed numerical check must return
+an error. A refit always requires an explicit request and creates a new fit.
+Predictions, uncertainty and inference use the reader's implementation.
+Exact optimizer replay, arbitrary wrapper objects and unavailable optional
+backends are outside this guarantee.
+
+The crate owns the reader even for embedded types from unstable modules.
+When a serialized type changes, retain the old meaning with a compatible
+default or add a version-specific reader and explicit conversion before
+validation. Never guess a missing statistical setting. Keep each earlier
+reader and its frozen fixtures through 1.x. Loss of support for a valid
+earlier fit on a supported platform is a release blocker.
+
+Before each release, add a synthetic baseline with
+`cargo test --locked --no-default-features --features unstable-internals --test fitted_state_process freeze_fitted_state -- --ignored --exact`.
+Commit the new directory under `tests/fixtures/fitted-state/` without
+replacing older files. The first portable baseline is `1.0.0-rc.8`. The normal
+Cargo test matrix reads every directory and compares post-fit results.
+
 ### 2.E — Julia-parity contract
 
 The promise "agrees with `MixedModels.jl`" is versioned through the
