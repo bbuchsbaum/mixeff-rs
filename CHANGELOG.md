@@ -12,7 +12,21 @@ vs. `unstable-internals` surface inventory.
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-11
+
+This candidate speeds up crossed mixed models and improves joint GLMM
+convergence checks. The serialized schema versions are unchanged.
+
 ### Changed
+
+- Crossed binomial-logit models, including those with correlated slopes,
+  can use the analytic derivative of the full joint Laplace likelihood.
+  TrustBQ can start with a single PIRLS solve and reuse its fixed-effect
+  curvature to save one initial gradient evaluation per fixed effect.
+  Rebuilds still probe every parameter. Fixed-effect covariance uses central
+  differences of the full score over the active fixed and covariance
+  parameters. The fit retains the objective-based routes for unsupported
+  designs and unavailable scores.
 
 - Large crossed LMMs fit several times faster (GH #24). Dense blocks larger
   than 256 columns now use [faer](https://crates.io/crates/faer)'s parallel
@@ -37,6 +51,23 @@ vs. `unstable-internals` surface inventory.
   the analytic gradient.
 
 ### Fixed (numerical)
+
+- Joint GLMM fits can continue after an objective-tolerance stop when the
+  stationarity check fails (GH #24). The automatic joint budget has a
+  3,000-evaluation floor and an 8,000-evaluation ceiling. An explicit
+  `max_feval` takes precedence. TrustBQ charges finite-difference Newton
+  polish probes to that budget and starts a step only when it can afford its
+  Hessian. Final convergence checks and fixed-effect inference have separate
+  costs. TrustBQ reports progress from the first joint objective evaluation.
+  Hosts can track stationarity checks and Hessian progress for polish and inference and use
+  `try_compiler_artifact()` to cancel and retry inference.
+- Crossed binomial-logit fits reuse a random-effects factor to solve nearby
+  conditional-mode equations. Each objective evaluation rebuilds the factor
+  at the accepted modes for the Laplace determinant. The same procedure
+  reduces the cost of the finite-difference covariance calculation.
+- A supplied joint GLMM covariance start skips the profiled optimization and
+  obtains the corresponding fixed-effect start in one PIRLS solve.
+  `restart_from_optimum` uses the fitted joint parameters and conditional modes.
 
 - Large crossed LMMs whose analytic gradient was declined by the old
   selected-inverse guard, or whose gradient-route fit stopped on an
@@ -82,6 +113,8 @@ vs. `unstable-internals` surface inventory.
 ### Changed
 
 - `Cargo.lock`: `cobyla` 1.0.0 → 1.0.2 (1.0.0 does not compile for wasm32).
+- The minimum `serde_json` version is now 1.0.157 so downstream builds
+  also pick up the JSON validation fixes when refreshing an older lockfile.
 
 ## [1.0.0-rc.6] - 2026-11-13
 
@@ -839,7 +872,9 @@ API framing, the inference surface, and release infrastructure.
   GLMM profile likelihood are explicitly **out of scope for 1.0** and tracked
   as post-1.0 work.
 
-[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.5...HEAD
+[Unreleased]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.7...HEAD
+[1.0.0-rc.7]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.6...v1.0.0-rc.7
+[1.0.0-rc.6]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.5...v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.4...v1.0.0-rc.5
 [1.0.0-rc.4]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.3...v1.0.0-rc.4
 [1.0.0-rc.3]: https://github.com/bbuchsbaum/mixeff-rs/compare/v1.0.0-rc.2...v1.0.0-rc.3

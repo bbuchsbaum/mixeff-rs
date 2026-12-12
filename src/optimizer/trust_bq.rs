@@ -80,6 +80,10 @@ pub(crate) struct TrustBqOptions {
     /// current centre is at most `gradient_tolerance_rel · max(1, |f|)`.
     /// `0` (the default) disables the first-order stop.
     pub(crate) gradient_tolerance_rel: f64,
+    /// Optional leading principal block of the initial model in solver
+    /// coordinates. The gradient loop probes the remaining columns and
+    /// always reverts to a full finite-difference model on a rebuild.
+    pub(crate) initial_hessian_block: Option<DMatrix<f64>>,
     /// Gradient-oracle loop only: coordinates (`true` entries) on which a
     /// step may remove at most `1 − FRACTION_TO_BOUNDARY_KEEP` of the
     /// distance to the lower bound, unless that distance is already within
@@ -129,6 +133,7 @@ impl Default for TrustBqOptions {
             rejected_step_model_reuse: 0,
             accepted_step_model_reuse: 0,
             gradient_tolerance_rel: 0.0,
+            initial_hessian_block: None,
             fraction_to_boundary: Vec::new(),
             reseed_at_radius_stop: false,
             stationarity_objective_tolerance: None,
@@ -267,7 +272,6 @@ struct RetainedModel {
     reuses: usize,
 }
 
-#[cfg(test)]
 pub(crate) fn minimize<F>(
     initial: &[f64],
     lower_bounds: &[f64],
@@ -1300,9 +1304,10 @@ where
     };
     let ftol_radius = (options.initial_radius / 16.0).max(options.final_radius);
 
-    let mut hessian = seed_hessian_from_gradient(
+    let (mut hessian, mut last_model_sample_count) = seed_hessian_from_gradient(
         &x,
         &g,
+        options.initial_hessian_block.as_ref(),
         lower_bounds,
         upper_bounds,
         options.max_evaluations,
@@ -1315,8 +1320,6 @@ where
     let mut consecutive_poor_accepts = 0usize;
     let mut radius_at_seed = radius;
     let mut reseeds_at_radius_stop = 0usize;
-    // The last seed count is reported through `last_model_sample_count`.
-    let last_model_sample_count = n;
 
     loop {
         if fevals >= options.max_evaluations {
@@ -1351,9 +1354,10 @@ where
                 f = best_f_eval;
                 g = best_g;
             }
-            hessian = seed_hessian_from_gradient(
+            (hessian, last_model_sample_count) = seed_hessian_from_gradient(
                 &x,
                 &g,
+                None,
                 lower_bounds,
                 upper_bounds,
                 options.max_evaluations,
@@ -1577,9 +1581,10 @@ where
                 if (consecutive_poor_accepts >= RESEED_AFTER_POOR_ACCEPTS || contracted)
                     && fevals + n < options.max_evaluations
                 {
-                    hessian = seed_hessian_from_gradient(
+                    (hessian, last_model_sample_count) = seed_hessian_from_gradient(
                         &x,
                         &g,
+                        None,
                         lower_bounds,
                         upper_bounds,
                         options.max_evaluations,
@@ -1628,9 +1633,10 @@ where
             {
                 // The secant model has stopped predicting the objective;
                 // start over from finite differences of the gradient.
-                hessian = seed_hessian_from_gradient(
+                (hessian, last_model_sample_count) = seed_hessian_from_gradient(
                     &x,
                     &g,
+                    None,
                     lower_bounds,
                     upper_bounds,
                     options.max_evaluations,
@@ -1667,13 +1673,14 @@ where
     Ok((value, gradient))
 }
 
-/// Symmetrized forward-difference Hessian of the oracle gradient at `x`
-/// (one oracle call per axis; axes pinned by their bounds or the budget
-/// keep a zero row, which the shifted step solver tolerates).
+/// Symmetrized forward-difference Hessian and the number of probes it cost.
+/// A supplied leading block saves one oracle call per covered axis. The
+/// remaining columns contain both the trailing block and the mixed terms.
 #[allow(clippy::too_many_arguments)]
 fn seed_hessian_from_gradient<F>(
     x: &[f64],
     g: &[f64],
+    leading: Option<&DMatrix<f64>>,
     lower_bounds: &[f64],
     upper_bounds: &[f64],
     max_evaluations: usize,
@@ -1681,13 +1688,24 @@ fn seed_hessian_from_gradient<F>(
     fevals: &mut usize,
     best_x: &mut Vec<f64>,
     best_f: &mut f64,
-) -> Result<DMatrix<f64>>
+) -> Result<(DMatrix<f64>, usize)>
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
 {
     let n = x.len();
+    let before = *fevals;
     let mut hessian = DMatrix::zeros(n, n);
-    for i in 0..n {
+    let mut first_probe = 0;
+    if let Some(block) = leading {
+        if !block.is_square() || block.nrows() > n || !block.iter().all(|x| x.is_finite()) {
+            return Err(MixedModelError::InvalidArgument(
+                "invalid TrustBQ initial Hessian block".into(),
+            ));
+        }
+        first_probe = block.nrows();
+        hessian.view_mut((0, 0), block.shape()).copy_from(block);
+    }
+    for i in first_probe..n {
         if *fevals >= max_evaluations {
             break;
         }
@@ -1709,13 +1727,18 @@ where
         if probe_g.iter().all(|value| value.is_finite()) {
             for j in 0..n {
                 hessian[(j, i)] = (probe_g[j] - g[j]) / delta;
+                // Only one of the two mixed partials was probed. Mirror
+                // it before averaging so its magnitude is preserved.
+                if j < first_probe {
+                    hessian[(i, j)] = hessian[(j, i)];
+                }
             }
         }
     }
     let transposed = hessian.transpose();
     hessian += transposed;
     hessian *= 0.5;
-    Ok(hessian)
+    Ok((hessian, *fevals - before))
 }
 
 /// Secant update of the model Hessian: BFGS when the pair has positive
@@ -2299,6 +2322,75 @@ mod tests {
         let g0 = -400.0 * x[0] * (x[1] - x[0] * x[0]) - 2.0 * (1.0 - x[0]);
         let g1 = 200.0 * (x[1] - x[0] * x[0]);
         Ok((f, vec![g0, g1]))
+    }
+
+    #[test]
+    fn leading_hessian_block_saves_probes_and_preserves_mixed_curvature() {
+        // A missing or halved mixed term cannot reach the minimizer in
+        // one Newton step. Both models must take exactly that step.
+        let (lower, upper) = unbounded(3);
+        let h = DMatrix::from_row_slice(3, 3, &[4., 1., -1., 1., 3., 1., -1., 1., 4.]);
+        let solve = |initial_hessian_block| {
+            minimize_with_gradient_and_progress(
+                &[1., -1., 1.],
+                &lower,
+                &upper,
+                TrustBqOptions {
+                    initial_radius: 4.,
+                    final_radius: 1e-7,
+                    gradient_tolerance_rel: 1e-9,
+                    initial_hessian_block,
+                    ..TrustBqOptions::default()
+                },
+                |x| {
+                    let x = DVector::from_column_slice(x);
+                    let g = &h * &x;
+                    Ok((0.5 * x.dot(&g), g.as_slice().to_vec()))
+                },
+                |_| Ok(false),
+            )
+            .unwrap()
+        };
+        let full = solve(None);
+        let partial = solve(Some(h.view((0, 0), (2, 2)).into_owned()));
+        for fit in [&full, &partial] {
+            assert!(fit.stop_reason.is_acceptable_convergence(), "{fit:?}");
+            assert!(fit.fmin < 1e-16, "{fit:?}");
+        }
+        assert_eq!(partial.last_model_sample_count, 1);
+        assert_eq!(partial.fevals, 3);
+        assert_eq!(full.fevals, partial.fevals + 2);
+    }
+
+    #[test]
+    fn inaccurate_initial_block_is_replaced_on_rebuild() {
+        let (lower, upper) = unbounded(2);
+        // Underestimating curvature by 100x forces a rejection. Contract
+        // far enough on that rejection to request an immediate rebuild.
+        let fit = minimize_with_gradient_and_progress(
+            &[0.01, 0.0],
+            &lower,
+            &upper,
+            TrustBqOptions {
+                initial_radius: 1.0,
+                shrink_factor: 0.5 / RESEED_RADIUS_CONTRACTION,
+                initial_hessian_block: Some(DMatrix::identity(1, 1)),
+                gradient_tolerance_rel: 1e-9,
+                max_evaluations: 12,
+                ..TrustBqOptions::default()
+            },
+            |x| {
+                Ok((
+                    50.0 * x[0].powi(2) + x[1].powi(2),
+                    vec![100.0 * x[0], 2.0 * x[1]],
+                ))
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(fit.last_model_sample_count, 2);
+        assert!(fit.stop_reason.is_acceptable_convergence(), "{fit:?}");
+        assert!(fit.fmin < 1e-16, "{fit:?}");
     }
 
     #[test]

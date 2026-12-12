@@ -3954,8 +3954,11 @@ fn joint_trust_bq_propagates_host_interrupt_callback_error() {
     let callback_events = Arc::clone(&events);
     let callback = FitProgressCallback::new(move |progress| {
         if progress.phase == FitProgressPhase::JointGlmmOptimizer {
-            callback_events.fetch_add(1, Ordering::SeqCst);
-            return Err(MixedModelError::Interrupted("test interrupt".to_string()));
+            let previous = callback_events.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(progress.current, previous, "missing early objective event");
+            if progress.current == 2 {
+                return Err(MixedModelError::Interrupted("test interrupt".to_string()));
+            }
         }
         Ok(())
     });
@@ -3963,13 +3966,14 @@ fn joint_trust_bq_propagates_host_interrupt_callback_error() {
     let error = model
         .fit_with_glmm_options(
             GlmmFitOptions::joint_laplace()
+                .with_optimizer_control(OptimizerControl::default().with_max_feval(3))
                 .with_optimizer(Optimizer::TrustBq)
                 .with_progress_callback(callback),
         )
         .unwrap_err();
 
     assert_eq!(error.code(), "interrupted");
-    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(events.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -5130,9 +5134,19 @@ fn joint_trust_bq_polish_resolves_small_gradient_gap() {
         .map(|g| g.abs())
         .fold(0.0_f64, f64::max);
     assert!(gradient_norm < 0.02, "gradient norm {gradient_norm}");
+    // The remaining two evaluations cannot pay for a full Newton stencil.
+    model.lmm.optsum.max_feval = 3000;
+    model.lmm.optsum.feval = 2998;
+    assert!(model
+        .polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 0.02)
+        .is_none());
+    assert_eq!(model.lmm.optsum.feval, 2998);
+    model.lmm.optsum.feval = 0;
     let polished = model
         .polish_joint_laplace_stationarity(&params, &lower_bounds, 4, 0.02)
         .unwrap();
+    assert!(model.lmm.optsum.feval >= (2 * params.len() * params.len() + 1) as i64);
+    assert!(model.lmm.optsum.feval <= model.lmm.optsum.max_feval);
     let after = model.joint_glmm_deviance_at_params(&polished, n_beta, 1);
     assert!(
         (after - pinned).abs() <= 1e-7,
@@ -7260,4 +7274,264 @@ fn glmm_verify_profiled_fallback_ignores_retained_initializer_budget() {
         crate::compiler::ConvergenceVerificationStatus::RestartAgrees
     );
     assert_eq!(fallback.opt_summary().initializer_max_feval, Some(8));
+}
+
+/// Exercise the automatic crossed-logit route through fitting and deferred inference.
+#[test]
+fn compact_and_wide_crossed_logit_use_single_initializer_and_joint_score_inference() {
+    let n = 1200;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(24);
+    let mut data = DataFrame::new();
+    let mut y = Vec::new();
+    let mut subject = Vec::new();
+    let mut item = Vec::new();
+    let mut condition = Vec::new();
+    for _ in 0..n {
+        let s = rand::Rng::gen_range(&mut rng, 0..16);
+        let i = rand::Rng::gen_range(&mut rng, 0..19);
+        let c = rand::Rng::gen_range(&mut rng, 0..11);
+        let eta = (s % 5) as f64 * 0.55 + (i % 4) as f64 * 0.65 + c as f64 * 0.1 - 2.5;
+        y.push(f64::from(rand::Rng::gen_bool(
+            &mut rng,
+            1.0 / (1.0 + (-eta).exp()),
+        )));
+        subject.push(format!("s{s}"));
+        item.push(format!("i{i}"));
+        condition.push(format!("c{c}"));
+    }
+    data.add_numeric("y", y).unwrap();
+    data.add_categorical("subject", subject).unwrap();
+    data.add_categorical("item", item).unwrap();
+    data.add_categorical("condition", condition).unwrap();
+    for formula in [
+        "y ~ 1 + (1 | subject) + (1 | item)",
+        "y ~ condition + (1 | subject) + (1 | item)",
+    ] {
+        let formula = parse_formula(formula).unwrap();
+        let mut model =
+            GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
+        model
+            .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
+            .unwrap();
+        let opt = model.opt_summary();
+        assert_eq!(opt.initializer_feval, Some(1));
+        assert_eq!(
+            opt.initializer_return_value.as_deref(),
+            Some("DEFAULT_THETA_PIRLS_BETA")
+        );
+        assert_eq!(opt.optimizer, Optimizer::TrustBq);
+        let artifact = model.try_compiler_artifact().unwrap();
+        let cert = artifact.optimizer_certificate.as_ref().unwrap();
+        assert!(cert.evidence.optimizer_stop.acceptable_stop);
+        assert!(cert.free_gradient_norm.unwrap() < 0.02);
+        assert!(cert.diagnostics.iter().any(|d| d
+            .message
+            .contains("used the analytic full joint-Laplace logit score")));
+        assert!(artifact
+            .fixed_effect_covariance_matrix
+            .as_ref()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.contains("analytic")));
+    }
+}
+
+/// Independent dense R reference starting at lme4 2.0.1's glmer fit.
+/// Solve Bᵀ(y - μ) = u to 1e-12 and differentiate the full deviance plus
+/// log|I + BᵀWB| with numDeriv Richardson steps (d = 0.02 and 0.01).
+/// The rank-one case omits the zero diagonal from the inverse Hessian,
+/// retaining its nonzero loading. The two SE estimates agree within 1e-7.
+#[test]
+fn compact_crossed_logit_score_matches_dense_reference_with_correlated_slopes() {
+    for (interior, deviance, loading, se) in [
+        (true, 1514.12225666, 0.33975524, [0.28517561, 0.21017881]),
+        (false, 1553.50284964, 0.32459869, [0.27228953, 0.11314956]),
+    ] {
+        let mut y = Vec::new();
+        let mut x = Vec::new();
+        let mut subject = Vec::new();
+        let mut item = Vec::new();
+        for s in 0..12 {
+            let a = ((s % 4) as f64 - 1.5) * 0.7;
+            let b = 0.45 * a
+                + if interior {
+                    ((s / 4) as f64 - 1.0) * 0.8
+                } else {
+                    0.0
+                };
+            for i in 0..9 {
+                for z in [-1.0, 1.0] {
+                    let eta = -0.35 + 0.5 * z + a + b * z + 0.21 * (i as f64 - 4.0);
+                    let successes = (6.0 / (1.0 + (-eta).exp())).round() as usize;
+                    for r in 0..6 {
+                        y.push(f64::from(r < successes));
+                        x.push(z);
+                        subject.push(format!("s{s}"));
+                        item.push(format!("i{i}"));
+                    }
+                }
+            }
+        }
+        let mut data = DataFrame::new();
+        data.add_numeric("y", y).unwrap();
+        data.add_numeric("x", x).unwrap();
+        data.add_categorical("s", subject).unwrap();
+        data.add_categorical("i", item).unwrap();
+        let formula = parse_formula("y ~ x + (1 + x | s) + (1 | i)").unwrap();
+        let mut model =
+            GeneralizedLinearMixedModel::new(formula, &data, Family::Bernoulli, None).unwrap();
+        assert_eq!(
+            model.lmm.even_variance_coordinates(),
+            [false, false, true, true]
+        );
+        model
+            .fit_with_glmm_options(GlmmFitOptions::joint_laplace())
+            .unwrap();
+        let opt = model.opt_summary();
+        assert_eq!(opt.initializer_feval, Some(1));
+        assert_eq!(opt.optimizer, Optimizer::TrustBq);
+        assert!((opt.fmin - deviance).abs() < 1e-7, "{}", opt.fmin);
+        assert!((model.theta[1] - loading).abs() < 1e-5, "{:?}", model.theta);
+        assert_eq!(model.theta[2] == 0.0, !interior, "{:?}", model.theta);
+        let artifact = model.try_compiler_artifact().unwrap();
+        let cert = artifact.optimizer_certificate.as_ref().unwrap();
+        assert!(cert.evidence.optimizer_stop.acceptable_stop);
+        assert!(cert.free_gradient_norm.unwrap() < 0.02);
+        assert!(cert.diagnostics.iter().any(|d| d
+            .message
+            .contains("used the analytic full joint-Laplace logit score")));
+        let covariance = model.vcov();
+        for j in 0..2 {
+            let actual = covariance[(j, j)].sqrt();
+            assert!((actual - se[j]).abs() < 1e-5, "{actual} vs {}", se[j]);
+        }
+    }
+}
+
+/// GH#24 item 5: a caller-supplied θ replaces the profiled initializer (one
+/// profiled PIRLS β solve at θ), for the fit and its refits.
+#[test]
+fn joint_start_theta_replaces_profiled_initializer() {
+    use std::sync::Mutex;
+    let mut cold = small_joint_poisson_fixture();
+    cold.fit_with_options(false, 1, false).unwrap();
+    assert!(cold
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
+    assert!(cold.opt_summary().initializer_feval.unwrap() > 1);
+
+    let initializer_events = Arc::new(Mutex::new(0usize));
+    let counter = initializer_events.clone();
+    let callback = FitProgressCallback::new(move |event| {
+        if event.phase == FitProgressPhase::GlmmInitializer {
+            *counter.lock().unwrap() += 1;
+        }
+        Ok(())
+    });
+    let mut warm = small_joint_poisson_fixture();
+    warm.fit_with_glmm_options(
+        GlmmFitOptions::joint_laplace()
+            .with_optimizer_control(
+                OptimizerControl::default().with_start_theta(cold.theta.clone()),
+            )
+            .with_progress_callback(callback),
+    )
+    .unwrap();
+    assert_eq!(*initializer_events.lock().unwrap(), 0);
+    assert_eq!(warm.opt_summary().initializer_feval, Some(1));
+    assert_eq!(
+        warm.opt_summary().initializer_return_value.as_deref(),
+        Some("SKIPPED:START_THETA_PIRLS_BETA")
+    );
+    assert!(warm
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
+    assert!(
+        (warm.objective() - cold.objective()).abs() <= 1e-6,
+        "warm {} vs cold {}",
+        warm.objective(),
+        cold.objective()
+    );
+
+    // A refit of the warm-started template starts the same way.
+    let y = warm.y.as_slice().to_vec();
+    warm.refit(&y).unwrap();
+    assert_eq!(warm.opt_summary().initializer_feval, Some(1));
+    assert!((warm.objective() - cold.objective()).abs() <= 1e-6);
+}
+
+/// GH#24 item 4: a joint `restart_from_optimum` starts the joint stage at the
+/// stored (β, θ), so even a budget far too small for a full refit (profiled
+/// initializer plus joint stage) reproduces the optimum without substituting
+/// the fast-PIRLS estimator.
+#[test]
+fn glmm_verify_joint_restart_from_optimum_starts_at_the_fitted_optimum() {
+    let mut model = small_joint_poisson_fixture();
+    model.fit_with_options(false, 1, false).unwrap();
+    assert!(model
+        .opt_summary()
+        .return_value
+        .starts_with("JOINT_LAPLACE:"));
+    let mut options = crate::model::linear::ConvergenceVerificationOptions::glmm_defaults();
+    options.max_function_evaluations = 25;
+    options.jitter_starts = 0;
+    let verification = model.verify_convergence_with_options(options).unwrap();
+    let run = &verification.runs[0];
+    assert_eq!(run.label, "restart_from_optimum");
+    let code = run.return_code.as_deref().unwrap();
+    assert!(code.starts_with("JOINT_LAPLACE"), "{code}");
+    assert!(run.agrees, "{run:?}");
+    assert!(run.objective_delta.unwrap().abs() <= 1e-8, "{run:?}");
+}
+
+#[test]
+fn interrupted_joint_inference_can_retry_without_refitting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut model = small_joint_poisson_fixture();
+    model.fit_with_options(false, 1, false).unwrap();
+    let expected = model
+        .clone()
+        .compiler_artifact()
+        .fixed_effect_covariance_matrix
+        .clone();
+    let initial = (model.objective(), model.opt_summary().feval);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    model.set_progress_callback(Some(FitProgressCallback::new(move |event| {
+        if event.phase == FitProgressPhase::JointGlmmInference {
+            assert!(event.total.is_some_and(|total| event.current <= total));
+            seen.fetch_add(1, Ordering::Relaxed);
+            if event.current == 2 {
+                return Err(MixedModelError::Interrupted("cancel inference".into()));
+            }
+        }
+        Ok(())
+    })));
+    assert!(matches!(
+        model.try_compiler_artifact(),
+        Err(MixedModelError::Interrupted(_))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // An infallible reader also completes the covariance even if this host
+    // still requests cancellation. It cannot permanently cache a partial result.
+    assert_eq!(
+        model
+            .clone()
+            .compiler_artifact()
+            .fixed_effect_covariance_matrix,
+        expected
+    );
+    model.set_progress_callback(None);
+    assert_eq!(
+        model
+            .try_compiler_artifact()
+            .unwrap()
+            .fixed_effect_covariance_matrix,
+        expected
+    );
+    assert_eq!((model.objective(), model.opt_summary().feval), initial);
 }

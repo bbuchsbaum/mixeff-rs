@@ -39,14 +39,15 @@ use crate::model::linear::{
 };
 use crate::model::traits::{Family, LinkFunction, MixedModelFit, RandomEffectTermInfo};
 use crate::optimizer::trust_bq::{
-    minimize_with_progress as minimize_trust_bq_with_progress, TrustBqOptions, TrustBqProgress,
-    TrustBqStopReason,
+    minimize as minimize_trust_bq, TrustBqOptions, TrustBqStopReason,
 };
 use crate::stats::{BlockDescription, MixedModelProfile, ModelSummary, VarCorr};
 use crate::types::{gh_norm, FitLogEntry, MatrixBlock, OptSummary, Optimizer, ReMat};
 mod certify;
 mod dispersion;
 mod joint;
+mod laplace_score;
+mod logit_hessian;
 mod metadata;
 mod optimizer;
 mod pirls;
@@ -215,8 +216,17 @@ pub struct GlmmFitOptions {
     /// Optional evaluation budget for the profiled initializer of a joint fit.
     /// `None` preserves the shared `optimizer_control.max_feval` behavior.
     /// Does not cap PIRLS iterations, certification, or wall time. Refits retain it.
+    /// Unused when an `optimizer_control.start_theta` replaces the initializer.
     pub initializer_max_feval: Option<usize>,
     /// Optional audit-recorded optimizer controls.
+    ///
+    /// For a joint fit (`fast = false`), a `start_theta` replaces the
+    /// profiled fast-PIRLS initializer: one profiled PIRLS solve at that θ
+    /// supplies β and the joint optimizer starts from `(β̂(θ), θ)`
+    /// (`initializer_feval` is then 1). Refits of such a template start the
+    /// same way. No profiled optimum is computed, so an uncertified joint
+    /// stop is returned as the joint candidate rather than replaced by the
+    /// labelled fast-PIRLS fallback.
     pub optimizer_control: OptimizerControl,
     /// Optional throttled host progress/interrupt callback.
     pub progress_callback: Option<FitProgressCallback>,
@@ -1071,6 +1081,21 @@ impl GeneralizedLinearMixedModel {
         }
     }
 
+    /// Complete deferred joint-Laplace inference with the fitted model's
+    /// progress callback. Cancellation leaves inference pending for a retry.
+    pub fn try_compiler_artifact(&mut self) -> Result<&CompiledModelArtifact> {
+        if self.joint_inference_pending && self.inspection.get().is_none() {
+            let mut probe = self.clone();
+            probe.issue_deferred_joint_laplace_inference();
+            probe.take_pending_interrupt()?;
+            self.inspection = std::sync::OnceLock::from(GlmmInspection {
+                artifact: probe.lmm.compiler_artifact.clone(),
+                pirls_certificate: probe.pirls_profiled_optimum_certificate,
+            });
+        }
+        Ok(self.compiler_artifact())
+    }
+
     unstable_internal_method! {
     /// The compiler artifact *without* completing a deferred profiled-optimum
     /// (PIRLS) certificate; deferred joint-Laplace fixed-effect inference is
@@ -1131,6 +1156,10 @@ impl GeneralizedLinearMixedModel {
         }
         Some(self.inspection.get_or_init(|| {
             let mut probe = self.clone();
+            // Infallible readers must never cache a cancelled partial Hessian.
+            if probe.joint_inference_pending {
+                probe.lmm.progress_callback = None;
+            }
             probe.complete_pirls_certificate();
             probe.issue_deferred_joint_laplace_inference();
             GlmmInspection {

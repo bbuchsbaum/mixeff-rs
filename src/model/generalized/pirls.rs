@@ -920,6 +920,12 @@ impl GeneralizedLinearMixedModel {
         let progress_callback = self.lmm.progress_callback.clone();
         let total_iterations = max_iter.max(1);
         let mut last_progress = 0usize;
+        // A fixed-β score-certified iteration has just rebuilt the working
+        // state at the final modes.  Retain that fact so the post-loop
+        // finalization does not perform the identical rebuild and score
+        // evaluation again.  Every other exit can leave `u` or the working
+        // state changed after the last rebuild, and must still finalize.
+        let mut fixed_beta_final_working_state = false;
 
         for iter in 0..total_iterations {
             if let Some(callback) = &progress_callback {
@@ -938,6 +944,7 @@ impl GeneralizedLinearMixedModel {
             };
             if accepted_score <= score_tol {
                 converged = true;
+                fixed_beta_final_working_state = !vary_beta;
                 break;
             }
 
@@ -1023,8 +1030,12 @@ impl GeneralizedLinearMixedModel {
         if !vary_beta {
             // The Laplace determinant and AGQ scale must describe the final
             // modes, including after an exhausted or failed conditional solve.
-            self.update_pirls_working_state(false, &mut sqrtwts, &mut working_y)?;
-            converged = self.conditional_mode_score_max_abs_with(&mut score_buf) <= score_tol;
+            // A score-certified loop exit has already established both at the
+            // current modes, so this is deliberately skipped only there.
+            if !fixed_beta_final_working_state {
+                self.update_pirls_working_state(false, &mut sqrtwts, &mut working_y)?;
+                converged = self.conditional_mode_score_max_abs_with(&mut score_buf) <= score_tol;
+            }
         }
         self.refresh_dispersion();
 
@@ -1198,10 +1209,18 @@ impl GeneralizedLinearMixedModel {
             c_vecs.push(DVector::from_vec(c_scaled));
         }
 
+        self.solve_random_effect_system(c_vecs)
+    }
+
+    // Solve (L L') x = rhs using the factored random-effect rows.
+    pub(super) fn solve_random_effect_system(
+        &self,
+        rhs_blocks: Vec<DVector<f64>>,
+    ) -> Vec<DMatrix<f64>> {
+        let k = self.lmm.reterms.len();
         let mut v_vecs: Vec<DVector<f64>> = Vec::with_capacity(k);
-        for j in 0..k {
+        for (j, mut rhs) in rhs_blocks.into_iter().enumerate() {
             let nranef_j = self.lmm.reterms[j].n_ranef();
-            let mut rhs = c_vecs[j].clone();
 
             debug_assert_eq!(rhs.len(), nranef_j);
             for (m, v_m) in v_vecs.iter().enumerate().take(j) {
@@ -1226,11 +1245,11 @@ impl GeneralizedLinearMixedModel {
             let mut rhs = v_vecs[j].clone();
 
             debug_assert_eq!(rhs.len(), nranef_j);
-            for m in (j + 1)..k {
+            for (m, solved) in u_vecs.iter().enumerate().skip(j + 1) {
                 crate::model::linear::subtract_block_transpose_matvec(
                     rhs.as_mut_slice(),
                     &self.lmm.l_blocks[glmm_block_index(m, j)],
-                    u_vecs[m].as_slice(),
+                    solved.as_slice(),
                 );
             }
 
@@ -1248,6 +1267,37 @@ impl GeneralizedLinearMixedModel {
             .zip(u_vecs)
             .map(|(rt, u)| DMatrix::from_column_slice(rt.vsize, rt.n_levels(), u.as_slice()))
             .collect()
+    }
+
+    /// Solve a nearby logit probe's conditional score equations using the last
+    /// RE factor for chord iterations. The caller rebuilds the actual factor
+    /// at the new modes before reading the Laplace determinant.
+    pub(super) fn refine_logit_probe_modes(&mut self) -> bool {
+        let fixed = self.fixed_linear_predictor();
+        let mut score = Vec::new();
+        let mut previous_norm = f64::INFINITY;
+        for iteration in 0..=4 {
+            self.update_eta_given_fixed(Some(&fixed));
+            let norm = self.conditional_mode_score_max_abs_with(&mut score);
+            // Hessian differences amplify objective noise. Require a tighter
+            // score than the ordinary PIRLS convergence tolerance here.
+            if norm <= 1e-11 {
+                return true;
+            }
+            if iteration == 4 || !norm.is_finite() || norm >= previous_norm {
+                break;
+            }
+            previous_norm = norm;
+            let rhs = score
+                .iter()
+                .map(|s| DVector::from_column_slice(s.as_slice()))
+                .collect::<Vec<_>>();
+            let correction = self.solve_random_effect_system(rhs);
+            for (mode, step) in self.u.iter_mut().zip(correction) {
+                *mode -= step;
+            }
+        }
+        false
     }
 
     /// Laplace approximation objective: deviance residuals + u penalty + log|L|.
@@ -1688,7 +1738,16 @@ impl GeneralizedLinearMixedModel {
             ));
         }
         self.lmm.set_theta(theta)?;
-        self.lmm.update_l()?;
+        // A fixed-β unit-dispersion solve first computes η and its
+        // conditional (no-logdet) objective, then immediately replaces the
+        // IRLS state and factors the RE rows.  No reader can observe this
+        // pre-PIRLS factorization, so avoid building it only on that path.
+        // Varying-β and estimated-dispersion solves retain the eager full
+        // factorization because their profiling paths may read it before
+        // their first working-state rebuild.
+        if vary_beta || self.family.has_dispersion() {
+            self.lmm.update_l()?;
+        }
         self.theta = theta.to_vec();
         let converged = self.pirls_with_options(vary_beta, false, max_iter, reset_modes)?;
         Ok(converged)

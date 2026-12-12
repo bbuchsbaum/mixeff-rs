@@ -902,6 +902,14 @@ pub(crate) struct JointLaplaceCertificationGradient {
 }
 
 impl JointLaplaceCertificationGradient {
+    /// Objective evaluations the probe spent: two per probe (a central pair,
+    /// or a forward probe and its base), the base point, and the closing
+    /// evaluation that restores the state after escalated probes.
+    pub(crate) fn evaluation_count(&self) -> usize {
+        let probes = self.curvature_probes.iter().map(Vec::len).sum::<usize>();
+        2 * probes + 1 + usize::from(self.was_escalated())
+    }
+
     fn was_escalated(&self) -> bool {
         !self.escalated_indices.is_empty() || !self.unassessable_indices.is_empty()
     }
@@ -1105,12 +1113,13 @@ pub(crate) fn unpivot_glmm_fixed_effect_covariance(
     result
 }
 
-pub(crate) fn glmm_joint_laplace_fixed_effect_covariance_matrix(
+pub(crate) fn glmm_joint_laplace_fixed_effect_covariance_matrix_with_provenance(
     coef_names: Vec<String>,
     covariance: &DMatrix<f64>,
     rank: usize,
     certification: &GlmmJointHessianCertification,
     omitted_boundary_theta_indices: &[usize],
+    score_based_hessian: bool,
 ) -> std::result::Result<FixedEffectCovarianceMatrix, String> {
     let finite = matrix_is_finite_local(covariance);
     let symmetric = finite && matrix_max_asymmetry_local(covariance) <= 1.0e-8;
@@ -1139,17 +1148,27 @@ pub(crate) fn glmm_joint_laplace_fixed_effect_covariance_matrix(
         coef_names,
         matrix_rows_local(covariance),
         details,
-        glmm_joint_laplace_hessian_notes(certification, omitted_boundary_theta_indices),
+        glmm_joint_laplace_hessian_notes_with_provenance(
+            certification,
+            omitted_boundary_theta_indices,
+            score_based_hessian,
+        ),
     ))
 }
 
-pub(crate) fn glmm_joint_laplace_hessian_notes(
+pub(crate) fn glmm_joint_laplace_hessian_notes_with_provenance(
     certification: &GlmmJointHessianCertification,
     omitted_boundary_theta_indices: &[usize],
+    score_based_hessian: bool,
 ) -> Vec<String> {
     let mut notes = vec![
-        "fixed-effect covariance derived as twice the beta block of the inverse central-finite-difference Hessian of the joint-laplace -2 log L objective over beta plus interior theta parameters"
-            .to_string(),
+        if score_based_hessian {
+            "fixed-effect covariance derived as twice the beta block of the inverse central-difference Hessian of the analytic full joint-laplace logit score over beta plus interior theta parameters"
+                .to_string()
+        } else {
+            "fixed-effect covariance derived as twice the beta block of the inverse central-finite-difference Hessian of the joint-laplace -2 log L objective over beta plus interior theta parameters"
+                .to_string()
+        },
         "this post-fit inference Hessian is distinct from the fit-time optimizer certificate and does not revise optimizer convergence status or certification quality"
             .to_string(),
         format!(
