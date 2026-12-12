@@ -560,7 +560,7 @@ fn joint_laplace_glmm_artifact_reports_certified_wald_rows_when_hessian_passes()
         (
             "(Intercept)",
             0.4685034243265831,
-            0.044537750826834761,
+            0.044_537_750_826_834_76,
             10.51924301584403,
         ),
         (

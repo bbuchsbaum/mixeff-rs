@@ -299,6 +299,7 @@ fn fit_gamma_log(data: &DataFrame, formula: &str, n_agq: usize) -> GeneralizedLi
     model
 }
 
+#[cfg(feature = "nlopt")]
 fn engine<'a>(fixture: &'a GammaGlmmFixture, name: &str) -> &'a EngineReference {
     fixture
         .engines
