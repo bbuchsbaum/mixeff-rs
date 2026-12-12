@@ -143,6 +143,33 @@ pub(super) fn faer_lower_inverse(l: &DMatrix<f64>, zero_tol: f64) -> Option<DMat
     Some(inv)
 }
 
+/// Form L⁻ᵀ L⁻¹ from a lower-triangular inverse. The selected-inverse
+/// recursion reads both triangles, but only one needs to be computed.
+pub(super) fn lower_inverse_gram(inv: &DMatrix<f64>) -> DMatrix<f64> {
+    use faer::linalg::matmul::triangular::{matmul, BlockStructure};
+    let n = inv.nrows();
+    debug_assert_eq!(n, inv.ncols());
+    let mut gram = DMatrix::zeros(n, n);
+    if n <= DENSE_BLOCKED_MIN_DIM {
+        gemm_acc(&mut gram, 1.0, inv, true, inv, false);
+        return gram;
+    }
+    let lower = faer_ref(inv);
+    matmul(
+        faer_mut(&mut gram),
+        BlockStructure::TriangularLower,
+        faer::Accum::Replace,
+        lower.transpose(),
+        BlockStructure::TriangularUpper,
+        lower,
+        BlockStructure::TriangularLower,
+        1.0,
+        faer_par(),
+    );
+    gram.fill_upper_triangle_with_lower_triangle();
+    gram
+}
+
 fn faer_ref(m: &DMatrix<f64>) -> faer::MatRef<'_, f64> {
     faer::MatRef::from_column_major_slice(m.as_slice(), m.nrows(), m.ncols())
 }
@@ -630,6 +657,24 @@ mod tests {
                 let diff = (&new - &old).amax() / scale;
                 assert!(diff < 1e-12, "m={m} n={n}: diff {diff:e}");
             }
+        }
+    }
+
+    #[test]
+    fn inverse_gram_matches_dense_product_across_panel_boundary() {
+        let mut rng = StdRng::seed_from_u64(153);
+        for n in [DENSE_BLOCKED_MIN_DIM, DENSE_BLOCKED_MIN_DIM + 13] {
+            let inv = DMatrix::from_fn(n, n, |i, j| {
+                if i < j || j % 23 == 0 {
+                    0.0
+                } else {
+                    rng.gen::<f64>() - 0.5
+                }
+            });
+            let expected = inv.tr_mul(&inv);
+            let actual = lower_inverse_gram(&inv);
+            assert!((&actual - expected).amax() < 1e-12);
+            assert_eq!(actual, actual.transpose());
         }
     }
 

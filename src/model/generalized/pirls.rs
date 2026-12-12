@@ -1100,6 +1100,12 @@ impl GeneralizedLinearMixedModel {
         } else {
             score.clone_from(&self.u);
         }
+        // Independent slopes need only the diagonal of Λ. Check the actual
+        // factors once per score, including after a change of theta.
+        let diagonal = self.lmm.reterms.iter().all(|term| {
+            (0..term.vsize)
+                .all(|col| (0..term.vsize).all(|row| row == col || term.lambda[(row, col)] == 0.0))
+        });
         let phi = self.pirls_phi();
         for obs in 0..self.y.len() {
             let mu = self.mu[obs];
@@ -1137,6 +1143,13 @@ impl GeneralizedLinearMixedModel {
             }
             for (term, block) in self.lmm.reterms.iter().zip(score.iter_mut()) {
                 let level = term.refs[obs] as usize;
+                if diagonal {
+                    for col in 0..term.vsize {
+                        let z_lambda = term.z[(col, obs)] * term.lambda[(col, col)];
+                        block[(col, level)] -= z_lambda * residual;
+                    }
+                    continue;
+                }
                 for col in 0..term.vsize {
                     let z_lambda: f64 = (0..term.vsize)
                         .map(|row| term.z[(row, obs)] * term.lambda[(row, col)])
