@@ -27,18 +27,17 @@ Optimizer controls include the TrustBQ start ladder, sample reuse, gradient
 oracle, and active-face refit strategies retained by later refits. Missing or
 unknown strategy values are refused rather than reset to constructor defaults.
 
-The JSON is an opaque engine-owned persistence record with schema
-`mixeff-rs.fitted-state` version `1.0.0`. Consumers must store the entire string
-without editing its contents. This is a new contract, independent of the
-existing reporting schemas. It is not a cross-version model exchange format.
+RC8 introduces `mixeff-rs.portable-fitted-state` version `1.0.0`. Store the
+entire JSON string unchanged and protect it like the original training data.
+The schema name and version select the reader. Files from RC7 and earlier use
+`mixeff-rs.fitted-state` version `1.0.0` and require their original build.
 
-Restoration requires matching crate version, engine source fingerprint, Cargo
-features, target, profile, compiler identity and Rust flags. These conservative
-checks can refuse an otherwise compatible build. They do not prove identical
-resolved dependency or linked native-library binaries. Exact design witnesses
-and numerical fitted-state witnesses provide additional reconstruction checks.
-Schema, configuration, missing-state and contradictory-state failures return a
-normal model error rather than initiating a replacement fit.
+The portable format records the writer's crate version, source fingerprint,
+Cargo features, target, profile, compiler and Rust flags for provenance.
+Compatible readers can restore a fit when these differ. They verify the model
+kind, reconstructed design and numerical results. Unknown formats, missing
+settings and inconsistent results return an error without triggering a refit.
+Post-fit queries use the reader's implementation.
 
 A SHA-256 checksum covers the original serialized payload bytes and envelope
 metadata. This detects accidental corruption; it does not authenticate the
@@ -63,7 +62,6 @@ with explicit options may replace the callback. For LMM bootstrap, use the
 fallible `try_parametricbootstrap` or `parametricbootstrap_with_options` API;
 the legacy infallible `parametricbootstrap` deliberately ignores callbacks.
 
-A successful Rust round trip is provider evidence. Downstream wrappers must
-separately store this payload, restore it when a live handle is unavailable, and
-test fresh-process save/load/query behavior. Until that consumer work passes,
-the existing R bridge's implicit-refit lifecycle limitations remain in effect.
+Wrappers must store this payload separately and restore it when a live handle
+is unavailable. Test saving, loading and querying in separate processes.
+Each wrapper is responsible for compatibility of its own saved objects.

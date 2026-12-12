@@ -14,14 +14,14 @@ It is a native Rust implementation of the penalized-least-squares formulation
 are tested against both on shared reference problems. It is also the numerical engine
 behind the [mixeff](https://github.com/bbuchsbaum/mixeff) R package.
 
-> **Status:** release candidate `1.0.0-rc.7`. The numerical core is stable; the
+> **Status:** release candidate `1.0.0-rc.8`. The numerical core is stable; the
 > public API is in its final soak before 1.0.0, so pin the exact version.
 
 ## Installation
 
 ```toml
 [dependencies]
-mixeff-rs = "=1.0.0-rc.7"
+mixeff-rs = "=1.0.0-rc.8"
 ```
 
 Before the candidate reaches crates.io, use the full commit SHA from the
@@ -146,7 +146,8 @@ numerical output.
 | Feature | Default | What it does |
 | --- | :---: | --- |
 | `nlopt` | ✓ | NLopt BOBYQA/NEWUOA optimizers, the fastest path. Needs CMake and a C/C++ toolchain. |
-| `parallel` | ✓ | Runs faer's large dense-block kernels in parallel (rayon). Without it they run sequentially and the rayon dependency stack is not built. |
+| `parallel` | ✓ | Runs large dense kernels on the global Rayon pool by default. |
+| `scoped-parallel` | | Enables a private thread budget for each fit on native targets. |
 | `prima` | | Routes bounded LMM optimization through the PRIMA C library. Set `PRIMA_DIR` if it is installed under a custom prefix. |
 | `faer-backend` | | Experimental: also routes the remaining small off-diagonal blocked-Cholesky updates through [faer](https://crates.io/crates/faer). Large dense blocks use faer regardless (see below). Results differ at rounding level. |
 | `rayon` | | Opt-in parallel execution for batch fitting of many responses. |
@@ -154,12 +155,16 @@ numerical output.
 
 Dense blocks larger than 256 columns (the second grouping factor of a crossed
 design, for example) are always factored with [faer](https://crates.io/crates/faer);
-smaller blocks keep the crate's own kernels. With the `parallel` feature on a
-native target those kernels use every core; set `MIXEFF_NUM_THREADS` before the
-first fit to cap them (`1` is sequential; unset or `0` uses rayon's default,
-which honours `RAYON_NUM_THREADS`). Hosts with a core limit, such as an R
-package under `R CMD check`, should set it to `2` or less, or build without
-`parallel`. Without the feature, and always on `wasm32`, they run sequentially.
+smaller blocks keep the crate's own kernels. On native targets, `parallel`
+reads `MIXEFF_NUM_THREADS` before the first use. Set it to `1` for serial
+work. An unset value or `0` uses Rayon's default, which honours
+`RAYON_NUM_THREADS`. Dense kernels always run sequentially on `wasm32`.
+
+For a per-fit budget, enable `scoped-parallel` and wrap the fit in
+`mixeff_rs::with_dense_threads(4, || model.fit(true))??`. The first `?`
+checks pool setup and the second checks the fit. The fit and its callbacks
+stay on the calling thread. Only dense kernels enter the private pool.
+One thread runs inline. Without `parallel`, work outside the scope is serial.
 
 With `default-features = false`, the crate builds in pure Rust and uses its
 own TrustBQ optimizer. This suits restricted build systems and binary
@@ -168,10 +173,9 @@ inherit the defaults:
 
 | Consumer | Recommended features |
 | --- | --- |
-| Rust application | default (`nlopt`) |
+| Rust application | default (`nlopt`, `parallel`) |
 | Restricted or pure-Rust builds | `default-features = false` |
-| R package, CRAN build | `default-features = false` |
-| R package, performance build | explicit `nlopt` |
+| mixeff R wrapper | `default-features = false`, `features = ["unstable-internals", "scoped-parallel"]` |
 
 ## Documentation
 

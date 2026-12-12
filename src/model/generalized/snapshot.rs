@@ -52,6 +52,10 @@ struct GlmmSnapshot {
     dispersion_profile: Option<DispersionProfileSnapshot>,
 }
 
+impl crate::model::snapshot::SnapshotPayload for GlmmSnapshot {
+    const KIND: &'static str = "glmm";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DispersionProfileSnapshot {
     method: GlmmDispersionMethod,
@@ -84,7 +88,8 @@ impl GeneralizedLinearMixedModel {
         });
     }
 
-    /// Serialize a fitted GLMM with its exact last PIRLS working LMM state.
+    /// Serialize a fitted GLMM and its last PIRLS working LMM in the versioned
+    /// fitted-state format. The snapshot includes private training data.
     pub fn snapshot_json(&self) -> Result<String> {
         let seal = self.fitted_state_seal.as_ref().ok_or_else(|| {
             MixedModelError::InvalidArgument(
